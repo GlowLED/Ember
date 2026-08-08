@@ -344,12 +344,12 @@ Acceptance criteria:
 
 ### Open questions (to resolve during M0–M1)
 
-1. **Content licensing**: the shipped sample pack and preset library — sources, license (e.g., CC0 vs CC-BY), and whether to ship them as a separate downloadable content pack (recommended).
-2. **Project file format**: Tracktion's native format vs. a custom `*.ember` JSON — choose during M1 after studying the engine's project-save API (custom is preferred for a stable v1 and clean diffs).
-3. **Convolution reverb** in v1: ship an algorithmic reverb only, or include an IR loader + a small CC0 IR set.
+1. **Content licensing — resolved for M2**: ship a compact bundled starter pack; project-authored audio is CC0 and every third-party asset has an explicit manifest entry.
+2. **Project file format — resolved for M2**: versioned `*.ember` JSON recursively stores the Tracktion `ValueTree`; binary plugin state is Base64 and legacy Tracktion edit files remain importable.
+3. **Convolution reverb — resolved for v1**: ship algorithmic reverb only; convolution remains a future enhancement.
 4. **Input device scope**: v1 supports mono/stereo recording only — confirm multi-channel interfaces (e.g. 8-in interface) are out of scope for v1.
-5. **Interface language**: English-only for v1 with a localization-ready architecture, or localize immediately (e.g. zh) — confirm.
-6. **MIDI controller support depth**: full MIDI-learn surface vs. basic (transport + a few CCs) for v1.
+5. **Interface language — resolved for v1**: English-only with centralized, localization-ready UI strings.
+6. **MIDI controller support — resolved for v1**: basic generic CC learn for automatable parameters; device profiles, banking and soft takeover are deferred.
 7. **Undo history depth / memory cap** for very long sessions.
 
 ---

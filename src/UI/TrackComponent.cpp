@@ -1,0 +1,123 @@
+#include "TrackComponent.h"
+
+TrackComponent::TrackComponent(EditHolder& eh, te::AudioTrack& t, te::Edit& e, int index)
+    : editHolder(eh), track(t), edit(e), trackIndex(index)
+{
+    muteButton.addListener(this);
+    soloButton.addListener(this);
+    recordButton.addListener(this);
+    volumeSlider.addListener(this);
+
+    addAndMakeVisible(muteButton);
+    addAndMakeVisible(soloButton);
+    addAndMakeVisible(recordButton);
+    addAndMakeVisible(volumeSlider);
+
+    volumeSlider.setRange(0.0, 1.0, 0.01);
+    volumeSlider.setValue(track.getVolumePlugin() != nullptr ?
+                         std::pow(10.0f, track.getVolumePlugin()->getVolumeDb() / 20.0f) : 1.0,
+                         juce::dontSendNotification);
+    volumeSlider.setSliderStyle(juce::Slider::LinearHorizontal);
+    volumeSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 40, 20);
+
+    auto hash = static_cast<unsigned int>(track.getName().hashCode());
+    trackColour = juce::Colour::fromHSL(
+        static_cast<float>(hash % 360) / 360.0f,
+        0.6f, 0.5f, 1.0f);
+
+    updateTrackState();
+}
+
+TrackComponent::~TrackComponent()
+{
+    muteButton.removeListener(this);
+    soloButton.removeListener(this);
+    recordButton.removeListener(this);
+    volumeSlider.removeListener(this);
+}
+
+void TrackComponent::paint(juce::Graphics& g)
+{
+    auto bounds = getLocalBounds();
+
+    g.setColour(juce::Colour(0xff252535));
+    g.fillRect(bounds);
+
+    g.setColour(trackColour);
+    g.fillRect(bounds.getX(), bounds.getY(), 3, bounds.getHeight());
+
+    g.setColour(juce::Colour(0xffd0d0e0));
+    g.setFont(juce::Font(juce::FontOptions(11.0f)));
+    g.drawText(track.getName(), bounds.reduced(5, 0).removeFromTop(20), juce::Justification::centredLeft);
+}
+
+void TrackComponent::resized()
+{
+    auto bounds = getLocalBounds().reduced(5);
+    bounds.removeFromTop(20);
+
+    auto buttonWidth = 25;
+    auto buttonHeight = 20;
+    auto spacing = 3;
+
+    muteButton.setBounds(bounds.removeFromLeft(buttonWidth).removeFromTop(buttonHeight));
+    bounds.removeFromLeft(spacing);
+    soloButton.setBounds(bounds.removeFromLeft(buttonWidth).removeFromTop(buttonHeight));
+    bounds.removeFromLeft(spacing);
+    recordButton.setBounds(bounds.removeFromLeft(buttonWidth).removeFromTop(buttonHeight));
+
+    bounds.removeFromLeft(spacing * 2);
+    volumeSlider.setBounds(bounds.removeFromTop(buttonHeight));
+}
+
+void TrackComponent::buttonClicked(juce::Button* button)
+{
+    if (button == &muteButton)
+    {
+        track.setMute(!track.isMuted(false));
+    }
+    else if (button == &soloButton)
+    {
+        track.setSolo(!track.isSolo(false));
+    }
+    else if (button == &recordButton)
+    {
+        auto armed = !editHolder.isTrackArmed(trackIndex);
+        editHolder.armTrackForRecording(trackIndex, armed);
+    }
+
+    updateTrackState();
+}
+
+void TrackComponent::sliderValueChanged(juce::Slider* slider)
+{
+    if (slider == &volumeSlider)
+    {
+        if (auto* vol = track.getVolumePlugin())
+        {
+            float dB = static_cast<float>(20.0 * std::log10(slider->getValue()));
+            vol->setVolumeDb(dB);
+        }
+    }
+}
+
+void TrackComponent::updateTrackState()
+{
+    muteButton.setToggleState(track.isMuted(false), juce::dontSendNotification);
+    soloButton.setToggleState(track.isSolo(false), juce::dontSendNotification);
+
+    if (track.isMuted(false))
+        muteButton.setColour(juce::TextButton::buttonColourId, juce::Colours::grey);
+    else
+        muteButton.setColour(juce::TextButton::buttonColourId, juce::Colours::transparentBlack);
+
+    if (track.isSolo(false))
+        soloButton.setColour(juce::TextButton::buttonColourId, juce::Colours::yellow);
+    else
+        soloButton.setColour(juce::TextButton::buttonColourId, juce::Colours::transparentBlack);
+
+    auto armed = editHolder.isTrackArmed(trackIndex);
+    recordButton.setToggleState(armed, juce::dontSendNotification);
+    recordButton.setColour(juce::TextButton::buttonColourId,
+                           armed ? juce::Colours::red : juce::Colours::transparentBlack);
+}

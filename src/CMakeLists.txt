@@ -15,6 +15,29 @@ target_sources(${TARGET_NAME}
         Main.cpp
         MainComponent.h
         MainComponent.cpp
+        Engine/EmberEngine.h
+        Engine/EmberEngine.cpp
+        Engine/EditHolder.h
+        Engine/EditHolder.cpp
+        UI/TransportBar.h
+        UI/TransportBar.cpp
+        UI/TimelineComponent.h
+        UI/TimelineComponent.cpp
+        UI/TrackComponent.h
+        UI/TrackComponent.cpp
+        UI/EmberLookAndFeel.h
+        UI/EmberLookAndFeel.cpp
+        UI/ContentBrowser.h
+        UI/ContentBrowser.cpp
+        UI/InspectorComponent.h
+        UI/InspectorComponent.cpp
+        UI/PianoRollComponent.h
+        UI/PianoRollComponent.cpp
+        Plugins/SimpleSynth.h
+        Plugins/EmberEffects.h
+        Plugins/EmberEffects.cpp
+        Content/StarterContent.h
+        Content/StarterContent.cpp
 )
 
 target_compile_definitions(${TARGET_NAME} PRIVATE

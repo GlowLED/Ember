@@ -39,7 +39,7 @@ public:
             setUsingNativeTitleBar(true);
             setContentOwned(new MainComponent(), true);
             setResizable(true, true);
-            centreWithSize(getWidth(), getHeight());
+            centreWithSize(1200, 800);
             setVisible(true);
         }
 

@@ -40,9 +40,14 @@ jobs:
       run: cmake -B build -DCMAKE_BUILD_TYPE=Release
 
     - name: Build
-      run: cmake --build build --config Release -j$(nproc)
+      run: |
+        cmake --build build --target Ember --config Release -j$(nproc)
+        cmake --build build --target EmberTests --config Release -j$(nproc)
+
+    - name: Test
+      run: ctest --test-dir build --output-on-failure
 
     - name: Verify Build
       run: |
-        ls -la build/src/Ember
+        ls -la build/src/Ember_artefacts/Release/Ember
         echo "Build successful!"

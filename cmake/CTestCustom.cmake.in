@@ -1,0 +1,6 @@
+# Tracktion registers tests for example executables that Ember intentionally does
+# not build. Ignore those upstream entries while retaining Ember's own tests.
+set(CTEST_CUSTOM_TESTS_IGNORE
+    Benchmarks
+    TestRunner
+)

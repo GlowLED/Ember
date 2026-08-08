@@ -1,10 +1,22 @@
 #pragma once
 
-#include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <tracktion_engine/tracktion_engine.h>
+#include "Engine/EmberEngine.h"
+#include "Engine/EditHolder.h"
+#include "UI/TransportBar.h"
+#include "UI/TimelineComponent.h"
+#include "UI/TrackComponent.h"
+#include "UI/EmberLookAndFeel.h"
+#include "UI/ContentBrowser.h"
+#include "UI/InspectorComponent.h"
+#include "UI/PianoRollComponent.h"
+
+namespace te = tracktion::engine;
 
 class MainComponent : public juce::Component,
-                      public juce::AudioIODeviceCallback
+                      public juce::MenuBarModel,
+                      private EditHolder::Listener
 {
 public:
     MainComponent();
@@ -13,22 +25,25 @@ public:
     void paint(juce::Graphics& g) override;
     void resized() override;
 
-    void audioDeviceIOCallbackWithContext(const float* const* inputChannelData,
-                                         int numInputChannels,
-                                         float* const* outputChannelData,
-                                         int numOutputChannels,
-                                         int numSamples,
-                                         const juce::AudioIODeviceCallbackContext& context) override;
-    void audioDeviceAboutToStart(juce::AudioIODevice* device) override;
-    void audioDeviceStopped() override;
+    juce::StringArray getMenuBarNames() override;
+    juce::PopupMenu getMenuForIndex(int topLevelMenuIndex, const juce::String& menuName) override;
+    void menuItemSelected(int menuItemID, int topLevelMenuIndex) override;
 
 private:
-    juce::AudioDeviceManager audioDeviceManager;
+    EmberLookAndFeel emberLookAndFeel;
+    EmberEngine engine;
+    EditHolder editHolder;
 
-    double currentSampleRate = 44100.0;
-    int currentBufferSize = 512;
-    double phase = 0.0;
-    double phaseIncrement = 0.0;
+    juce::MenuBarComponent menuBar;
+    TransportBar transportBar;
+    ContentBrowser contentBrowser;
+    TimelineComponent timelineComponent;
+    InspectorComponent inspectorComponent;
+    PianoRollComponent pianoRollComponent;
+    std::vector<juce::PluginDescription> pluginMenuItems;
+    std::unique_ptr<juce::PropertiesFile> pluginSettings;
+
+    void editChanged() override { repaint(); }
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MainComponent)
 };
