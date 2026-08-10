@@ -21,6 +21,8 @@ target_sources(${TARGET_NAME}
         Engine/EditHolder.cpp
         UI/TransportBar.h
         UI/TransportBar.cpp
+        UI/TitleBarComponent.h
+        UI/TitleBarComponent.cpp
         UI/TimelineComponent.h
         UI/TimelineComponent.cpp
         UI/TrackComponent.h

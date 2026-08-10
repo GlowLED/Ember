@@ -1,8 +1,8 @@
 #include "MainComponent.h"
 
-MainComponent::MainComponent()
+MainComponent::MainComponent(juce::DocumentWindow* ownerWindow)
     : editHolder(engine),
-      menuBar(this),
+      titleBar(*ownerWindow, this),
       transportBar(editHolder),
       contentBrowser(editHolder),
       timelineComponent(editHolder),
@@ -16,7 +16,7 @@ MainComponent::MainComponent()
     pluginSettings = std::make_unique<juce::PropertiesFile>(settingsOptions);
 
     setLookAndFeel(&emberLookAndFeel);
-    addAndMakeVisible(menuBar);
+    addAndMakeVisible(titleBar);
     addAndMakeVisible(transportBar);
     addAndMakeVisible(contentBrowser);
     addAndMakeVisible(timelineComponent);
@@ -43,7 +43,7 @@ void MainComponent::resized()
 {
     auto area = getLocalBounds();
 
-    menuBar.setBounds(area.removeFromTop(24));
+    titleBar.setBounds(area.removeFromTop(32));
     transportBar.setBounds(area.removeFromTop(50));
 
     const int browserWidth = juce::jlimit(190, 250, getWidth() / 5);

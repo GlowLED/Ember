@@ -35,6 +35,16 @@ juce::Font EmberLookAndFeel::getLabelFont(juce::Label& label)
                                         juce::jmax(12.0f, label.getFont().getHeight()), juce::Font::plain));
 }
 
+juce::Font EmberLookAndFeel::getMenuBarFont(juce::MenuBarComponent&, int, const juce::String&)
+{
+    return juce::Font(juce::FontOptions("Atkinson Hyperlegible", 13.0f, juce::Font::plain));
+}
+
+void EmberLookAndFeel::drawMenuBarBackground(juce::Graphics& g, int, int, bool, juce::MenuBarComponent&)
+{
+    g.fillAll(EmberColours::soot);
+}
+
 void EmberLookAndFeel::drawButtonBackground(juce::Graphics& g, juce::Button& button,
                                              const juce::Colour& background,
                                              bool highlighted, bool down)

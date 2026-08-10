@@ -4,6 +4,7 @@
 #include <tracktion_engine/tracktion_engine.h>
 #include "Engine/EmberEngine.h"
 #include "Engine/EditHolder.h"
+#include "UI/TitleBarComponent.h"
 #include "UI/TransportBar.h"
 #include "UI/TimelineComponent.h"
 #include "UI/TrackComponent.h"
@@ -19,7 +20,7 @@ class MainComponent : public juce::Component,
                       private EditHolder::Listener
 {
 public:
-    MainComponent();
+    explicit MainComponent(juce::DocumentWindow* ownerWindow);
     ~MainComponent() override;
 
     void paint(juce::Graphics& g) override;
@@ -34,7 +35,7 @@ private:
     EmberEngine engine;
     EditHolder editHolder;
 
-    juce::MenuBarComponent menuBar;
+    TitleBarComponent titleBar;
     TransportBar transportBar;
     ContentBrowser contentBrowser;
     TimelineComponent timelineComponent;

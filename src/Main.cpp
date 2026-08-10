@@ -1,5 +1,6 @@
 #include <juce_audio_devices/juce_audio_devices.h>
 #include "MainComponent.h"
+#include "UI/EmberLookAndFeel.h"
 
 class EmberApplication : public juce::JUCEApplication
 {
@@ -31,14 +32,19 @@ public:
     {
     public:
         MainWindow(juce::String name)
-            : DocumentWindow(name,
-                             juce::Desktop::getInstance().getDefaultLookAndFeel()
-                                 .findColour(ResizableWindow::backgroundColourId),
-                             DocumentWindow::allButtons)
+            : DocumentWindow(name, EmberColours::soot, DocumentWindow::allButtons)
         {
-            setUsingNativeTitleBar(true);
-            setContentOwned(new MainComponent(), true);
-            setResizable(true, true);
+            setUsingNativeTitleBar(false);
+            setTitleBarHeight(0);
+            setResizable(true, false);
+            setResizeLimits(900, 600, 32768, 32768);
+
+           #if JUCE_MAC
+            resizableBorder.reset(new juce::ResizableBorderComponent(this, getConstrainer()));
+            juce::Component::addChildComponent(resizableBorder.get());
+           #endif
+
+            setContentOwned(new MainComponent(this), true);
             centreWithSize(1200, 800);
             setVisible(true);
         }
