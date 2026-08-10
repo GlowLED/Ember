@@ -1,4 +1,5 @@
 #include "TrackComponent.h"
+#include "EmberLookAndFeel.h"
 
 TrackComponent::TrackComponent(EditHolder& eh, te::AudioTrack& t, te::Edit& e, int index)
     : editHolder(eh), track(t), edit(e), trackIndex(index)
@@ -40,13 +41,13 @@ void TrackComponent::paint(juce::Graphics& g)
 {
     auto bounds = getLocalBounds();
 
-    g.setColour(juce::Colour(0xff252535));
+    g.setColour(EmberColours::graphite);
     g.fillRect(bounds);
 
     g.setColour(trackColour);
     g.fillRect(bounds.getX(), bounds.getY(), 3, bounds.getHeight());
 
-    g.setColour(juce::Colour(0xffd0d0e0));
+    g.setColour(EmberColours::bone);
     g.setFont(juce::Font(juce::FontOptions(11.0f)));
     g.drawText(track.getName(), bounds.reduced(5, 0).removeFromTop(20), juce::Justification::centredLeft);
 }

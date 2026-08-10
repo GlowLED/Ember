@@ -1,4 +1,5 @@
 #include "TransportBar.h"
+#include "EmberLookAndFeel.h"
 
 TransportBar::TransportBar(EditHolder& eh)
     : editHolder(eh)
@@ -57,8 +58,8 @@ void TransportBar::transportChanged()
 
 void TransportBar::paint(juce::Graphics& g)
 {
-    g.fillAll(juce::Colour(0xff2d2d3d));
-    g.setColour(juce::Colour(0xff404050));
+    g.fillAll(EmberColours::graphite);
+    g.setColour(EmberColours::smoke);
     g.drawRect(getLocalBounds(), 1);
 }
 

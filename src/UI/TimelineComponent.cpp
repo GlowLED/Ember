@@ -25,7 +25,7 @@ void TimelineComponent::paint(juce::Graphics& g)
 {
     auto bounds = getLocalBounds();
 
-    g.fillAll(juce::Colour(0xff1e1e2e));
+    g.fillAll(EmberColours::soot);
 
     auto rulerBounds = bounds.removeFromTop(30);
     drawTimeRuler(g, rulerBounds);
@@ -245,10 +245,10 @@ int TimelineComponent::getTrackFromY(int y) const
 
 void TimelineComponent::drawTimeRuler(juce::Graphics& g, juce::Rectangle<int> bounds)
 {
-    g.setColour(juce::Colour(0xff2d2d3d));
+    g.setColour(EmberColours::graphite);
     g.fillRect(bounds);
 
-    g.setColour(juce::Colour(0xff808090));
+    g.setColour(EmberColours::mutedBone);
     g.setFont(juce::Font(juce::FontOptions(10.0f)));
 
     auto startTime = getTimeFromX(bounds.getX());
@@ -292,7 +292,7 @@ void TimelineComponent::drawTimeRuler(juce::Graphics& g, juce::Rectangle<int> bo
 
 void TimelineComponent::drawTrackHeaders(juce::Graphics& g, juce::Rectangle<int> bounds)
 {
-    g.setColour(juce::Colour(0xff252535));
+    g.setColour(EmberColours::graphite);
     g.fillRect(bounds);
 
     auto* edit = editHolder.getEdit();
@@ -310,12 +310,12 @@ void TimelineComponent::drawTrackHeaders(juce::Graphics& g, juce::Rectangle<int>
             bounds.getWidth(),
             static_cast<int>(pixelsPerTrack));
 
-        g.setColour(juce::Colour(0xff353545));
+        g.setColour(EmberColours::smoke);
         g.fillRect(trackBounds);
-        g.setColour(juce::Colour(0xff505060));
+        g.setColour(EmberColours::smoke.brighter(0.15f));
         g.drawRect(trackBounds, 1);
 
-        g.setColour(juce::Colour(0xffd0d0e0));
+        g.setColour(EmberColours::bone);
         g.setFont(juce::Font(juce::FontOptions(12.0f)));
         g.drawText(track->getName(), trackBounds.reduced(5, 0), juce::Justification::centredLeft);
 
@@ -354,7 +354,7 @@ void TimelineComponent::drawClips(juce::Graphics& g, juce::Rectangle<int> bounds
             if (clipBounds.intersects(bounds))
             {
                 auto isAudio = dynamic_cast<te::WaveAudioClip*>(clip) != nullptr;
-                auto colour = isAudio ? juce::Colour(0xff4a90d9) : juce::Colour(0xff7b68ee);
+                auto colour = isAudio ? EmberColours::sage : EmberColours::ember;
 
                 g.setColour(colour.withAlpha(0.7f));
                 g.fillRect(clipBounds.reduced(1));
@@ -372,7 +372,7 @@ void TimelineComponent::drawClips(juce::Graphics& g, juce::Rectangle<int> bounds
 
                 if (auto* audio = dynamic_cast<te::AudioClipBase*>(clip))
                 {
-                    g.setColour(juce::Colour(0xffd88a4b));
+                    g.setColour(EmberColours::ember);
                     const auto fadeInX = clipBounds.getX() + static_cast<int>(audio->getFadeIn().inSeconds() * pixelsPerSecond);
                     const auto fadeOutX = clipBounds.getRight() - static_cast<int>(audio->getFadeOut().inSeconds() * pixelsPerSecond);
                     g.drawLine(static_cast<float>(clipBounds.getX()), static_cast<float>(clipBounds.getBottom()),

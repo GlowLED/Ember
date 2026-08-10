@@ -14,13 +14,15 @@ PianoRollComponent::~PianoRollComponent()
 
 void PianoRollComponent::paint(juce::Graphics& g)
 {
-    g.fillAll(EmberColours::soot);
+    g.fillAll(EmberColours::graphite);
     auto* clip = dynamic_cast<te::MidiClip*>(editHolder.getSelectedClip());
     if (clip == nullptr)
     {
         g.setColour(EmberColours::mutedBone);
         g.setFont(juce::Font(juce::FontOptions("Atkinson Hyperlegible", 14.0f, juce::Font::plain)));
         g.drawText("Select a MIDI clip to edit notes", getLocalBounds(), juce::Justification::centred);
+        g.setColour(EmberColours::smoke);
+        g.drawHorizontalLine(0, 0.0f, static_cast<float>(getWidth()));
         return;
     }
 
@@ -85,6 +87,9 @@ void PianoRollComponent::paint(juce::Graphics& g)
         g.drawLine(x, static_cast<float>(lane.getBottom() - 3), x, y, 2.0f);
         g.fillEllipse(x - 3.0f, y - 3.0f, 6.0f, 6.0f);
     }
+
+    g.setColour(EmberColours::smoke);
+    g.drawHorizontalLine(0, 0.0f, static_cast<float>(getWidth()));
 }
 
 void PianoRollComponent::mouseDoubleClick(const juce::MouseEvent& event)
