@@ -13,6 +13,7 @@ public:
 
     void paint(juce::Graphics&) override;
     void resized() override;
+    void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
 
 private:
     EditHolder& editHolder;
@@ -44,6 +45,8 @@ private:
     te::EditItemID learnPluginID;
     juce::String learnParameterID;
     bool refreshing = false;
+    int scrollOffset = 0;
+    int contentHeight = 680;
 
     void refresh();
     void rebuildParameterControls();

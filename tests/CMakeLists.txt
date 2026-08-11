@@ -11,8 +11,12 @@ target_sources(${TEST_TARGET}
         EmberTests.cpp
         ../src/Engine/EmberEngine.h
         ../src/Engine/EmberEngine.cpp
+        ../src/Engine/EditHolder.h
+        ../src/Engine/EditHolder.cpp
         ../src/Plugins/EmberEffects.h
         ../src/Plugins/EmberEffects.cpp
+        ../src/Content/StarterContent.h
+        ../src/Content/StarterContent.cpp
 )
 
 target_compile_definitions(${TEST_TARGET} PRIVATE

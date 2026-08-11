@@ -94,11 +94,23 @@ void InspectorComponent::paint(juce::Graphics& g)
     g.fillAll(EmberColours::graphite);
     g.setColour(EmberColours::smoke.brighter(0.10f));
     g.drawLine(0.0f, 0.0f, 0.0f, static_cast<float>(getHeight()));
+    if (contentHeight > getHeight())
+    {
+        const float visible = static_cast<float>(getHeight()) / static_cast<float>(contentHeight);
+        const float thumbHeight = juce::jmax(24.0f, getHeight() * visible);
+        const float travel = static_cast<float>(getHeight()) - thumbHeight;
+        const float top = travel * static_cast<float>(scrollOffset) / static_cast<float>(contentHeight - getHeight());
+        g.setColour(EmberColours::smoke.brighter(0.15f));
+        g.fillRoundedRectangle(static_cast<float>(getWidth() - 5), top + 2.0f, 3.0f, thumbHeight - 4.0f, 1.5f);
+    }
 }
 
 void InspectorComponent::resized()
 {
     auto area = getLocalBounds().reduced(12);
+    contentHeight = 520 + static_cast<int>(parameterSliders.size()) * 28;
+    scrollOffset = juce::jlimit(0, juce::jmax(0, contentHeight - getHeight()), scrollOffset);
+    area.translate(0, -scrollOffset);
     titleLabel.setBounds(area.removeFromTop(24));
     area.removeFromTop(6);
     nameLabel.setBounds(area.removeFromTop(28));
@@ -148,12 +160,31 @@ void InspectorComponent::resized()
     chooseCompTakeButton.setBounds(compEditRow.reduced(1));
 }
 
+void InspectorComponent::mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails& wheel)
+{
+    scrollOffset = juce::jlimit(0, juce::jmax(0, contentHeight - getHeight()),
+                                scrollOffset - juce::roundToInt(wheel.deltaY * 120.0f));
+    resized();
+    repaint();
+}
+
 void InspectorComponent::refresh()
 {
     const juce::ScopedValueSetter<bool> setter(refreshing, true);
     auto* track = editHolder.getSelectedTrack();
     nameLabel.setText(track != nullptr ? track->getName() : "No track selected", juce::dontSendNotification);
-    typeLabel.setText(track != nullptr ? "Track " + juce::String(te::getAudioTracks(*editHolder.getEdit()).indexOf(track) + 1)
+    juce::String roleName;
+    if (track != nullptr)
+    {
+        switch (editHolder.getTrackRole(track->itemID))
+        {
+            case TrackRole::audio: roleName = "AUDIO"; break;
+            case TrackRole::instrument: roleName = "INSTRUMENT"; break;
+            case TrackRole::bus: roleName = "BUS"; break;
+            case TrackRole::returnTrack: roleName = "RETURN"; break;
+        }
+    }
+    typeLabel.setText(track != nullptr ? roleName + "  •  Track " + juce::String(te::getAudioTracks(*editHolder.getEdit()).indexOf(track) + 1)
                                        : "Select a track or clip", juce::dontSendNotification);
 
     pluginIDs.clear();

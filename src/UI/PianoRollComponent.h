@@ -16,6 +16,8 @@ public:
     void mouseDrag(const juce::MouseEvent&) override;
     void mouseUp(const juce::MouseEvent&) override;
     void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override
+    { return std::make_unique<juce::AccessibilityHandler>(*this, juce::AccessibilityRole::group); }
 
 private:
     EditHolder& editHolder;

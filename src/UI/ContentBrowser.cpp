@@ -14,6 +14,9 @@ ContentBrowser::ContentBrowser(EditHolder& holder)
     listBox.setModel(this);
     listBox.setRowHeight(44);
     listBox.setOutlineThickness(0);
+    previewFormats.registerBasicFormats();
+    previewPlayer.setSource(&previewTransport);
+    editHolder.getEngine().getDeviceManager().deviceManager.addAudioCallback(&previewPlayer);
 
     juce::PropertiesFile::Options settingsOptions;
     settingsOptions.applicationName = "EmberContent";
@@ -62,6 +65,15 @@ ContentBrowser::ContentBrowser(EditHolder& holder)
         scanUserDirectory(userDirectory);
     rebuildFilter();
 
+    samplesTab.onClick = [this] { showTab(Tab::samples); };
+    instrumentsTab.onClick = [this] { showTab(Tab::instruments); };
+    effectsTab.onClick = [this] { showTab(Tab::effects); };
+    filesTab.onClick = [this] { showTab(Tab::files); };
+    favoritesTab.onClick = [this] { showTab(Tab::favorites); };
+    previewButton.onClick = [this] { previewSelectedItem(); };
+    previewButton.setEnabled(false);
+    showTab(Tab::samples);
+
     addTrackButton.onClick = [this]
     {
         editHolder.addTrack("New track");
@@ -100,12 +112,19 @@ ContentBrowser::ContentBrowser(EditHolder& holder)
 
     for (auto* child : { static_cast<juce::Component*>(&titleLabel), static_cast<juce::Component*>(&searchEditor),
                          static_cast<juce::Component*>(&listBox), static_cast<juce::Component*>(&addTrackButton),
-                         static_cast<juce::Component*>(&importButton), static_cast<juce::Component*>(&addFolderButton) })
+                         static_cast<juce::Component*>(&importButton), static_cast<juce::Component*>(&addFolderButton),
+                         static_cast<juce::Component*>(&samplesTab), static_cast<juce::Component*>(&instrumentsTab),
+                         static_cast<juce::Component*>(&effectsTab), static_cast<juce::Component*>(&filesTab),
+                         static_cast<juce::Component*>(&favoritesTab), static_cast<juce::Component*>(&previewButton) })
         addAndMakeVisible(child);
 }
 
 ContentBrowser::~ContentBrowser()
 {
+    previewTransport.stop();
+    previewTransport.setSource(nullptr);
+    previewPlayer.setSource(nullptr);
+    editHolder.getEngine().getDeviceManager().deviceManager.removeAudioCallback(&previewPlayer);
     searchEditor.removeListener(this);
     listBox.setModel(nullptr);
 }
@@ -122,9 +141,21 @@ void ContentBrowser::resized()
     auto area = getLocalBounds().reduced(12);
     titleLabel.setBounds(area.removeFromTop(24));
     area.removeFromTop(4);
+    auto tabs = area.removeFromTop(56);
+    auto firstRow = tabs.removeFromTop(28);
+    const int firstThird = firstRow.getWidth() / 3;
+    samplesTab.setBounds(firstRow.removeFromLeft(firstThird).reduced(1));
+    instrumentsTab.setBounds(firstRow.removeFromLeft(firstThird).reduced(1));
+    effectsTab.setBounds(firstRow.reduced(1));
+    const int secondHalf = tabs.getWidth() / 2;
+    filesTab.setBounds(tabs.removeFromLeft(secondHalf).reduced(1));
+    favoritesTab.setBounds(tabs.reduced(1));
+    area.removeFromTop(6);
     searchEditor.setBounds(area.removeFromTop(30));
     area.removeFromTop(10);
-    auto footer = area.removeFromBottom(100);
+    auto footer = area.removeFromBottom(134);
+    previewButton.setBounds(footer.removeFromTop(28));
+    footer.removeFromTop(6);
     addTrackButton.setBounds(footer.removeFromTop(28));
     footer.removeFromTop(6);
     importButton.setBounds(footer.removeFromTop(28));
@@ -190,9 +221,12 @@ void ContentBrowser::listBoxItemDoubleClicked(int row, const juce::MouseEvent&)
 
 void ContentBrowser::listBoxItemClicked(int row, const juce::MouseEvent& event)
 {
-    if (!event.mods.isPopupMenu() || !juce::isPositiveAndBelow(row, static_cast<int>(filteredItems.size())))
+    if (!juce::isPositiveAndBelow(row, static_cast<int>(filteredItems.size())))
         return;
     auto& item = allItems[static_cast<size_t>(filteredItems[static_cast<size_t>(row)])];
+    previewButton.setEnabled(item.pluginType == "audioFile");
+    if (!event.mods.isPopupMenu())
+        return;
     item.favorite = !item.favorite;
     juce::StringArray favorites;
     for (const auto& candidate : allItems)
@@ -213,8 +247,9 @@ void ContentBrowser::rebuildFilter()
     filteredItems.clear();
     const auto filter = searchEditor.getText().trim().toLowerCase();
     for (int i = 0; i < static_cast<int>(allItems.size()); ++i)
-        if (filter.isEmpty() || allItems[static_cast<size_t>(i)].name.toLowerCase().contains(filter)
-                             || allItems[static_cast<size_t>(i)].group.toLowerCase().contains(filter))
+        if (itemMatchesTab(allItems[static_cast<size_t>(i)])
+            && (filter.isEmpty() || allItems[static_cast<size_t>(i)].name.toLowerCase().contains(filter)
+                                 || allItems[static_cast<size_t>(i)].group.toLowerCase().contains(filter)))
             filteredItems.push_back(i);
     std::stable_sort(filteredItems.begin(), filteredItems.end(), [this](int a, int b)
     {
@@ -275,5 +310,54 @@ void ContentBrowser::ensureTrackSelected()
             editHolder.selectTrack(tracks.getFirst()->itemID);
         else
             editHolder.addTrack("Track 1");
+    }
+}
+
+void ContentBrowser::showTab(Tab tab)
+{
+    activeTab = tab;
+    samplesTab.setToggleState(tab == Tab::samples, juce::dontSendNotification);
+    instrumentsTab.setToggleState(tab == Tab::instruments, juce::dontSendNotification);
+    effectsTab.setToggleState(tab == Tab::effects, juce::dontSendNotification);
+    filesTab.setToggleState(tab == Tab::files, juce::dontSendNotification);
+    favoritesTab.setToggleState(tab == Tab::favorites, juce::dontSendNotification);
+    rebuildFilter();
+}
+
+bool ContentBrowser::itemMatchesTab(const Item& item) const
+{
+    switch (activeTab)
+    {
+        case Tab::samples: return item.pluginType == "audioFile" || item.pluginType == "starterSampler";
+        case Tab::instruments: return item.group.containsIgnoreCase("instrument") || item.group.containsIgnoreCase("synth");
+        case Tab::effects: return item.group.containsIgnoreCase("effect");
+        case Tab::files: return item.pluginType == "audioFile";
+        case Tab::favorites: return item.favorite || getItemKey(item) == lastUsedKey;
+    }
+    return true;
+}
+
+void ContentBrowser::previewSelectedItem()
+{
+    if (previewTransport.isPlaying())
+    {
+        previewTransport.stop();
+        previewButton.setButtonText("Preview");
+        return;
+    }
+    const int row = listBox.getSelectedRow();
+    if (!juce::isPositiveAndBelow(row, static_cast<int>(filteredItems.size())))
+        return;
+    const auto& item = allItems[static_cast<size_t>(filteredItems[static_cast<size_t>(row)])];
+    if (item.pluginType != "audioFile")
+        return;
+    if (auto* reader = previewFormats.createReaderFor(juce::File(item.presetID)))
+    {
+        previewTransport.setSource(nullptr);
+        previewSource = std::make_unique<juce::AudioFormatReaderSource>(reader, true);
+        previewTransport.setSource(previewSource.get(), 0, nullptr, reader->sampleRate);
+        previewTransport.setPosition(0.0);
+        previewTransport.start();
+        previewButton.setButtonText("Stop preview");
     }
 }

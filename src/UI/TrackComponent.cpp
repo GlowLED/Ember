@@ -14,10 +14,11 @@ TrackComponent::TrackComponent(EditHolder& eh, te::AudioTrack& t, te::Edit& e, i
     addAndMakeVisible(recordButton);
     addAndMakeVisible(volumeSlider);
 
-    volumeSlider.setRange(0.0, 1.0, 0.01);
-    volumeSlider.setValue(track.getVolumePlugin() != nullptr ?
-                         std::pow(10.0f, track.getVolumePlugin()->getVolumeDb() / 20.0f) : 1.0,
+    volumeSlider.setRange(-60.0, 12.0, 0.1);
+    volumeSlider.setValue(track.getVolumePlugin() != nullptr ? track.getVolumePlugin()->getVolumeDb() : 0.0f,
                          juce::dontSendNotification);
+    volumeSlider.setTextValueSuffix(" dB");
+    volumeSlider.setDoubleClickReturnValue(true, 0.0);
     volumeSlider.setSliderStyle(juce::Slider::LinearHorizontal);
     volumeSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 40, 20);
 
@@ -75,16 +76,18 @@ void TrackComponent::buttonClicked(juce::Button* button)
 {
     if (button == &muteButton)
     {
-        track.setMute(!track.isMuted(false));
+        editHolder.selectTrack(track.itemID);
+        editHolder.toggleSelectedTrackMute();
     }
     else if (button == &soloButton)
     {
-        track.setSolo(!track.isSolo(false));
+        editHolder.selectTrack(track.itemID);
+        editHolder.toggleSelectedTrackSolo();
     }
     else if (button == &recordButton)
     {
-        auto armed = !editHolder.isTrackArmed(trackIndex);
-        editHolder.armTrackForRecording(trackIndex, armed);
+        editHolder.selectTrack(track.itemID);
+        editHolder.toggleSelectedTrackArm();
     }
 
     updateTrackState();
@@ -94,11 +97,7 @@ void TrackComponent::sliderValueChanged(juce::Slider* slider)
 {
     if (slider == &volumeSlider)
     {
-        if (auto* vol = track.getVolumePlugin())
-        {
-            float dB = static_cast<float>(20.0 * std::log10(slider->getValue()));
-            vol->setVolumeDb(dB);
-        }
+        editHolder.setTrackVolumeDb(track.itemID, static_cast<float>(slider->getValue()));
     }
 }
 

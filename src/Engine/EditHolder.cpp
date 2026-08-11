@@ -1,7 +1,83 @@
 #include "EditHolder.h"
+#include <array>
+#include <set>
 #include "../Plugins/EmberEffects.h"
 #include "../Content/StarterContent.h"
 #include <random>
+
+namespace
+{
+    const juce::Identifier emberRoleProperty { "emberRole" };
+    const juce::Identifier emberColourProperty { "emberColour" };
+
+    juce::String roleToString(TrackRole role)
+    {
+        switch (role)
+        {
+            case TrackRole::audio:       return "audio";
+            case TrackRole::instrument:  return "instrument";
+            case TrackRole::bus:         return "bus";
+            case TrackRole::returnTrack: return "return";
+        }
+        return "audio";
+    }
+
+    TrackRole roleFromString(const juce::String& value)
+    {
+        if (value == "instrument") return TrackRole::instrument;
+        if (value == "bus") return TrackRole::bus;
+        if (value == "return") return TrackRole::returnTrack;
+        return TrackRole::audio;
+    }
+
+    juce::Colour fallbackTrackColour(const juce::String& name)
+    {
+        static const std::array<juce::Colour, 8> palette {
+            juce::Colour(0xff7fa79a), juce::Colour(0xffd88a4b), juce::Colour(0xff829ac7), juce::Colour(0xffbd7f91),
+            juce::Colour(0xff9b8bc2), juce::Colour(0xffc3a46f), juce::Colour(0xff76a7b7), juce::Colour(0xffa58e79)
+        };
+        return palette[static_cast<size_t>(std::abs(name.hashCode()) % static_cast<int>(palette.size()))];
+    }
+
+    te::AutomatableParameter* findAutomationParameter(te::Edit* edit,
+                                                       const AutomationTarget& target)
+    {
+        if (edit == nullptr || target.pluginID.isInvalid())
+            return nullptr;
+        auto plugin = edit->getPluginCache().getPluginFor(target.pluginID);
+        if (plugin == nullptr || plugin->getOwnerTrack() == nullptr
+            || plugin->getOwnerTrack()->itemID != target.trackID)
+            return nullptr;
+        for (auto* parameter : plugin->getAutomatableParameters())
+            if (parameter != nullptr && parameter->paramID == target.parameterID)
+                return parameter;
+        return nullptr;
+    }
+}
+
+struct EditHolder::MeterConnection
+{
+    MeterConnection(te::EditItemID trackID_, te::LevelMeterPlugin* meter_)
+        : trackID(trackID_), plugin(meter_)
+    {
+        if (auto* meter = dynamic_cast<te::LevelMeterPlugin*>(plugin.get()))
+            meter->measurer.addClient(client);
+    }
+
+    ~MeterConnection()
+    {
+        if (auto* meter = dynamic_cast<te::LevelMeterPlugin*>(plugin.get()))
+            meter->measurer.removeClient(client);
+    }
+
+    te::EditItemID trackID;
+    te::Plugin::Ptr plugin;
+    te::LevelMeasurer::Client client;
+    float leftDb = -100.0f;
+    float rightDb = -100.0f;
+    float averageDb = -100.0f;
+    bool clipped = false;
+};
 
 EditHolder::EditHolder(EmberEngine& engine)
     : emberEngine(engine)
@@ -13,9 +89,14 @@ EditHolder::EditHolder(EmberEngine& engine)
 
 EditHolder::~EditHolder()
 {
+    *renderOwnerAlive = false;
+    if (renderHandle != nullptr)
+        renderHandle->cancel();
+    renderHandle.reset();
     stopTimer();
     cancelPendingUpdate();
     emberEngine.getDeviceManager().deviceManager.removeMidiInputDeviceCallback({}, this);
+    clearMeterConnections();
     if (edit != nullptr)
     {
         edit->getTransport().stop(true, true);
@@ -24,6 +105,7 @@ EditHolder::~EditHolder()
 
 void EditHolder::createNewEdit()
 {
+    clearMeterConnections();
     edit = emberEngine.createNewEdit();
     currentFile = juce::File{};
     selectedTrackID = {};
@@ -36,6 +118,7 @@ void EditHolder::createNewEdit()
 
 void EditHolder::loadEdit(const juce::File& file)
 {
+    clearMeterConnections();
     edit = emberEngine.loadEdit(file);
     currentFile = file;
     selectedTrackID = {};
@@ -49,6 +132,14 @@ bool EditHolder::saveEdit(const juce::File& file)
 {
     if (edit != nullptr)
     {
+        for (auto* track : te::getAudioTracks(*edit))
+        {
+            if (!track->state.hasProperty(emberRoleProperty))
+                track->state.setProperty(emberRoleProperty, roleToString(getTrackRole(track->itemID)), nullptr);
+            if (!track->state.hasProperty(emberColourProperty))
+                track->state.setProperty(emberColourProperty,
+                    static_cast<juce::int64>(fallbackTrackColour(track->getName()).getARGB()), nullptr);
+        }
         const bool saved = emberEngine.saveEdit(*edit, file);
         if (saved)
             currentFile = file.withFileExtension("ember");
@@ -105,6 +196,8 @@ void EditHolder::setupEdit()
             }
         }
     }
+
+    rebuildMeterConnections();
 }
 
 void EditHolder::play()
@@ -149,6 +242,7 @@ void EditHolder::undo()
     if (edit != nullptr)
     {
         edit->undo();
+        synchroniseVolumeParameters();
         notifyEditChanged();
     }
 }
@@ -158,6 +252,7 @@ void EditHolder::redo()
     if (edit != nullptr)
     {
         edit->redo();
+        synchroniseVolumeParameters();
         notifyEditChanged();
     }
 }
@@ -357,15 +452,43 @@ void EditHolder::beginTransaction(const juce::String& name)
 
 te::AudioTrack* EditHolder::addTrack(const juce::String& name)
 {
+    return addTypedTrack(TrackRole::audio, name);
+}
+
+te::AudioTrack* EditHolder::addTypedTrack(TrackRole role, const juce::String& name)
+{
     if (edit == nullptr)
         return nullptr;
 
-    beginTransaction("Add track");
+    beginTransaction("Add " + roleToString(role) + " track");
     auto track = edit->insertNewAudioTrack(te::TrackInsertPoint::getEndOfTracks(*edit), nullptr);
     if (track != nullptr)
     {
-        if (name.isNotEmpty())
-            track->setName(name);
+        const auto defaultName = role == TrackRole::instrument ? "Instrument"
+                               : role == TrackRole::bus ? "Bus"
+                               : role == TrackRole::returnTrack ? "Return"
+                               : "Audio";
+        track->setName(name.isNotEmpty() ? name : defaultName);
+        track->state.setProperty(emberRoleProperty, roleToString(role), &edit->getUndoManager());
+        track->state.setProperty(emberColourProperty,
+                                 static_cast<juce::int64>(fallbackTrackColour(track->getName()).getARGB()),
+                                 &edit->getUndoManager());
+
+        if (role == TrackRole::returnTrack)
+        {
+            int nextBus = 0;
+            for (auto* existing : te::getAudioTracks(*edit))
+                for (auto* plugin : existing->pluginList)
+                    if (auto* aux = dynamic_cast<te::AuxReturnPlugin*>(plugin))
+                        nextBus = juce::jmax(nextBus, aux->busNumber.get() + 1);
+            auto returnPlugin = edit->getPluginCache().createNewPlugin(te::AuxReturnPlugin::xmlTypeName, {});
+            if (returnPlugin != nullptr)
+            {
+                if (auto* auxReturn = dynamic_cast<te::AuxReturnPlugin*>(returnPlugin.get()))
+                    auxReturn->busNumber = nextBus;
+                track->pluginList.insertPlugin(returnPlugin, 0, nullptr);
+            }
+        }
         selectedTrackID = track->itemID;
         selectedClipID = {};
         notifyEditChanged();
@@ -401,6 +524,333 @@ bool EditHolder::renameTrack(te::EditItemID trackID, const juce::String& name)
         return true;
     }
     return false;
+}
+
+std::vector<TrackUiState> EditHolder::getTrackUiStates() const
+{
+    std::vector<TrackUiState> result;
+    if (edit == nullptr)
+        return result;
+
+    auto tracks = te::getAudioTracks(*edit);
+    result.reserve(static_cast<size_t>(tracks.size()));
+    for (int index = 0; index < tracks.size(); ++index)
+    {
+        auto* track = tracks[index];
+        if (track == nullptr)
+            continue;
+        TrackUiState state;
+        state.id = track->itemID;
+        state.name = track->getName();
+        state.role = getTrackRole(track->itemID);
+        state.colour = getTrackColour(track->itemID);
+        state.muted = track->isMuted(false);
+        state.solo = track->isSolo(false);
+        state.armed = isTrackArmed(index);
+        if (auto* volume = track->getVolumePlugin())
+        {
+            state.volumeDb = volume->getVolumeDb();
+            state.pan = volume->getPan();
+        }
+        state.outputName = track->getOutput().getDescriptiveOutputName();
+        result.push_back(std::move(state));
+    }
+    return result;
+}
+
+TrackRole EditHolder::getTrackRole(te::EditItemID trackID) const
+{
+    if (edit == nullptr)
+        return TrackRole::audio;
+    auto* track = dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, trackID));
+    if (track == nullptr)
+        return TrackRole::audio;
+    const auto stored = track->state.getProperty(emberRoleProperty).toString();
+    if (stored.isNotEmpty())
+        return roleFromString(stored);
+    for (auto* plugin : track->pluginList)
+    {
+        if (dynamic_cast<te::AuxReturnPlugin*>(plugin) != nullptr)
+            return TrackRole::returnTrack;
+        if (plugin->isSynth())
+            return TrackRole::instrument;
+    }
+    for (auto* clip : track->getClips())
+        if (dynamic_cast<te::MidiClip*>(clip) != nullptr)
+            return TrackRole::instrument;
+    return TrackRole::audio;
+}
+
+bool EditHolder::setTrackRole(te::EditItemID trackID, TrackRole role)
+{
+    if (edit == nullptr)
+        return false;
+    if (auto* track = te::findTrackForID(*edit, trackID))
+    {
+        beginTransaction("Change track role");
+        track->state.setProperty(emberRoleProperty, roleToString(role), &edit->getUndoManager());
+        notifyEditChanged();
+        return true;
+    }
+    return false;
+}
+
+juce::Colour EditHolder::getTrackColour(te::EditItemID trackID) const
+{
+    if (edit != nullptr)
+        if (auto* track = te::findTrackForID(*edit, trackID))
+        {
+            const auto value = static_cast<juce::uint32>(static_cast<juce::int64>(track->state.getProperty(emberColourProperty)));
+            if (value != 0)
+                return juce::Colour(value);
+            return fallbackTrackColour(track->getName());
+        }
+    return fallbackTrackColour(trackID.toString());
+}
+
+bool EditHolder::setTrackColour(te::EditItemID trackID, juce::Colour colour)
+{
+    if (edit == nullptr)
+        return false;
+    if (auto* track = te::findTrackForID(*edit, trackID))
+    {
+        beginTransaction("Change track colour");
+        track->state.setProperty(emberColourProperty, static_cast<juce::int64>(colour.getARGB()),
+                                 &edit->getUndoManager());
+        notifyEditChanged();
+        return true;
+    }
+    return false;
+}
+
+bool EditHolder::setTrackVolumeDb(te::EditItemID trackID, float volumeDb)
+{
+    if (edit == nullptr)
+        return false;
+    auto* track = dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, trackID));
+    if (track == nullptr || track->getVolumePlugin() == nullptr)
+        return false;
+    beginTransaction("Change track volume");
+    const auto sliderPosition = te::decibelsToVolumeFaderPosition(
+        juce::jlimit(-60.0f, 12.0f, volumeDb));
+    track->getVolumePlugin()->volume = sliderPosition;
+    track->getVolumePlugin()->setSliderPos(sliderPosition);
+    notifyEditChanged();
+    return true;
+}
+
+bool EditHolder::setTrackPan(te::EditItemID trackID, float pan)
+{
+    if (edit == nullptr)
+        return false;
+    auto* track = dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, trackID));
+    if (track == nullptr || track->getVolumePlugin() == nullptr)
+        return false;
+    beginTransaction("Change track pan");
+    const auto panPosition = juce::jlimit(-1.0f, 1.0f, pan);
+    track->getVolumePlugin()->pan = panPosition;
+    track->getVolumePlugin()->setPan(panPosition);
+    notifyEditChanged();
+    return true;
+}
+
+bool EditHolder::routeTrackTo(te::EditItemID sourceTrackID, te::EditItemID destinationTrackID)
+{
+    if (edit == nullptr || sourceTrackID == destinationTrackID)
+        return false;
+    auto* source = dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, sourceTrackID));
+    auto* destination = destinationTrackID.isValid()
+        ? dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, destinationTrackID)) : nullptr;
+    if (source == nullptr || (destination != nullptr && destination->getOutput().feedsInto(source)))
+        return false;
+    beginTransaction("Route track");
+    if (destination != nullptr)
+        source->getOutput().setOutputToTrack(destination);
+    else
+        source->getOutput().setOutputToDefaultDevice(false);
+    notifyEditChanged();
+    return true;
+}
+
+MeterSnapshot EditHolder::getMeterSnapshot(te::EditItemID trackID)
+{
+    const auto found = meterConnections.find(trackID.getRawID());
+    if (found == meterConnections.end())
+        return {};
+    auto& meter = *found->second;
+    const auto left = meter.client.getAndClearAudioLevel(0).dB;
+    const auto right = meter.client.getNumChannelsUsed() > 1
+        ? meter.client.getAndClearAudioLevel(1).dB : left;
+    const auto smooth = [](float current, float incoming)
+    {
+        if (incoming > current)
+            return incoming;
+        return juce::jmax(-100.0f, current - 1.8f);
+    };
+    meter.leftDb = smooth(meter.leftDb, left);
+    meter.rightDb = smooth(meter.rightDb, right);
+    const auto instantAverage = 0.5f * (meter.leftDb + meter.rightDb);
+    meter.averageDb += (instantAverage - meter.averageDb) * 0.12f;
+    meter.clipped = meter.clipped || meter.client.getAndClearOverload()
+                              || meter.leftDb >= -0.1f || meter.rightDb >= -0.1f;
+    return { meter.leftDb, meter.rightDb, meter.averageDb, meter.clipped };
+}
+
+void EditHolder::clearMeterClip(te::EditItemID trackID)
+{
+    if (const auto found = meterConnections.find(trackID.getRawID()); found != meterConnections.end())
+    {
+        found->second->clipped = false;
+        found->second->client.reset();
+    }
+}
+
+float EditHolder::getMasterVolumeDb() const
+{
+    if (edit != nullptr)
+        if (auto master = edit->getMasterVolumePlugin())
+            return master->getVolumeDb();
+    return 0.0f;
+}
+
+bool EditHolder::setMasterVolumeDb(float volumeDb)
+{
+    if (edit == nullptr || edit->getMasterVolumePlugin() == nullptr)
+        return false;
+    beginTransaction("Change master volume");
+    const auto sliderPosition = te::decibelsToVolumeFaderPosition(
+        juce::jlimit(-60.0f, 12.0f, volumeDb));
+    edit->getMasterVolumePlugin()->volume = sliderPosition;
+    edit->getMasterVolumePlugin()->setSliderPos(sliderPosition);
+    notifyEditChanged();
+    return true;
+}
+
+std::vector<PluginUiState> EditHolder::getPluginUiStates(te::EditItemID trackID) const
+{
+    std::vector<PluginUiState> result;
+    if (edit == nullptr)
+        return result;
+    auto* track = dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, trackID));
+    if (track == nullptr)
+        return result;
+    result.reserve(static_cast<size_t>(track->pluginList.size()));
+    for (auto* plugin : track->pluginList)
+        if (plugin != nullptr)
+            result.push_back({ plugin->itemID, trackID, plugin->getName(), plugin->getPluginType(),
+                               plugin->isEnabled(),
+                               dynamic_cast<te::ExternalPlugin*>(plugin) != nullptr });
+    return result;
+}
+
+std::vector<AutomationTarget> EditHolder::getAutomationTargets(te::EditItemID trackID) const
+{
+    std::vector<AutomationTarget> result;
+    if (edit == nullptr)
+        return result;
+    auto* track = dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, trackID));
+    if (track == nullptr)
+        return result;
+    for (auto* plugin : track->pluginList)
+        if (plugin != nullptr)
+            for (auto* parameter : plugin->getAutomatableParameters())
+                if (parameter != nullptr)
+                    result.push_back({ trackID, plugin->itemID, parameter->paramID,
+                                       plugin->getName() + " / " + parameter->getParameterName() });
+    return result;
+}
+
+std::vector<AutomationPointState> EditHolder::getAutomationPoints(const AutomationTarget& target) const
+{
+    std::vector<AutomationPointState> result;
+    if (auto* parameter = findAutomationParameter(edit.get(), target))
+    {
+        auto& curve = parameter->getCurve();
+        result.reserve(static_cast<size_t>(curve.getNumPoints()));
+        for (int index = 0; index < curve.getNumPoints(); ++index)
+        {
+            const auto point = curve.getPoint(index);
+            result.push_back({ point.time, point.value, point.curve });
+        }
+    }
+    return result;
+}
+
+bool EditHolder::addAutomationPoint(const AutomationTarget& target, tracktion::TimePosition time,
+                                    float value, float tension)
+{
+    auto* parameter = findAutomationParameter(edit.get(), target);
+    if (parameter == nullptr)
+        return false;
+    beginTransaction("Add automation point");
+    parameter->getCurve().addPoint(juce::jmax(tracktion::TimePosition(), time),
+                                   parameter->valueRange.snapToLegalValue(value),
+                                   juce::jlimit(-1.0f, 1.0f, tension));
+    notifyEditChanged();
+    return true;
+}
+
+bool EditHolder::moveAutomationPoint(const AutomationTarget& target, int index,
+                                     tracktion::TimePosition time, float value)
+{
+    auto* parameter = findAutomationParameter(edit.get(), target);
+    if (parameter == nullptr || !juce::isPositiveAndBelow(index, parameter->getCurve().getNumPoints()))
+        return false;
+    beginTransaction("Move automation point");
+    parameter->getCurve().movePoint(index, juce::jmax(tracktion::TimePosition(), time),
+                                    parameter->valueRange.snapToLegalValue(value), true);
+    notifyEditChanged();
+    return true;
+}
+
+bool EditHolder::removeAutomationPoint(const AutomationTarget& target, int index)
+{
+    auto* parameter = findAutomationParameter(edit.get(), target);
+    if (parameter == nullptr || !juce::isPositiveAndBelow(index, parameter->getCurve().getNumPoints()))
+        return false;
+    beginTransaction("Delete automation point");
+    parameter->getCurve().removePoint(index);
+    notifyEditChanged();
+    return true;
+}
+
+bool EditHolder::setAutomationPointTension(const AutomationTarget& target, int index, float tension)
+{
+    auto* parameter = findAutomationParameter(edit.get(), target);
+    if (parameter == nullptr || !juce::isPositiveAndBelow(index, parameter->getCurve().getNumPoints()))
+        return false;
+    beginTransaction("Change automation curve");
+    parameter->getCurve().setCurveValue(index, juce::jlimit(-1.0f, 1.0f, tension));
+    notifyEditChanged();
+    return true;
+}
+
+bool EditHolder::isReadingAutomation() const
+{
+    return edit != nullptr && edit->getAutomationRecordManager().isReadingAutomation();
+}
+
+bool EditHolder::isWritingAutomation() const
+{
+    return edit != nullptr && edit->getAutomationRecordManager().isWritingAutomation();
+}
+
+void EditHolder::setReadingAutomation(bool enabled)
+{
+    if (edit == nullptr || enabled == isReadingAutomation())
+        return;
+    beginTransaction("Change automation read mode");
+    edit->getAutomationRecordManager().setReadingAutomation(enabled);
+    notifyEditChanged();
+}
+
+void EditHolder::setWritingAutomation(bool enabled)
+{
+    if (edit == nullptr || enabled == isWritingAutomation())
+        return;
+    beginTransaction("Change automation write mode");
+    edit->getAutomationRecordManager().setWritingAutomation(enabled);
+    notifyEditChanged();
 }
 
 te::WaveAudioClip* EditHolder::importAudioFile(const juce::File& file, int trackIndex,
@@ -644,6 +1094,17 @@ bool EditHolder::setSelectedClipGain(float gainDb)
         return false;
     beginTransaction("Set clip gain");
     clip->setGainDB(juce::jlimit(-60.0f, 12.0f, gainDb));
+    notifyEditChanged();
+    return true;
+}
+
+bool EditHolder::setSelectedClipMuted(bool muted)
+{
+    auto* clip = getSelectedClip();
+    if (clip == nullptr)
+        return false;
+    beginTransaction(muted ? "Mute clip" : "Unmute clip");
+    clip->setMuted(muted);
     notifyEditChanged();
     return true;
 }
@@ -1144,12 +1605,175 @@ bool EditHolder::useNextTakeForCompAtPlayhead()
     return true;
 }
 
+bool EditHolder::startRender(const RenderRequest& request)
+{
+    if (edit == nullptr || renderProgress.running || !request.destinationDirectory.isDirectory())
+        return false;
+
+    auto safeName = request.fileName.trim().replaceCharacters("\\/:*?\"<>|", "_________");
+    if (safeName.isEmpty())
+        safeName = "Ember Mix";
+
+    activeRenderRequest = request;
+    ++renderGeneration;
+    renderResult = {};
+    renderProgress = { 0.0f, "Preparing render…", true, true };
+    pendingRenders.clear();
+    completedRenderCount = 0;
+
+    const auto allTracks = te::getAllTracks(*edit);
+    auto addRender = [this, &request](juce::String name, juce::BigInteger tracks, bool masterEffects)
+    {
+        auto file = request.destinationDirectory.getChildFile(name).withFileExtension("wav");
+        if (file.existsAsFile())
+            file = file.getNonexistentSibling(false);
+        pendingRenders.push_back({ file, std::move(tracks), masterEffects });
+    };
+
+    if (request.source == RenderSource::allTrackStems)
+    {
+        for (auto* track : te::getAudioTracks(*edit))
+        {
+            const int index = allTracks.indexOf(track);
+            if (index < 0)
+                continue;
+            juce::BigInteger bits;
+            bits.setBit(index);
+            const auto trackName = track->getName().replaceCharacters("\\/:*?\"<>|", "_________");
+            addRender(safeName + " — " + trackName, bits, false);
+        }
+    }
+    else
+    {
+        juce::BigInteger bits;
+        if (request.source == RenderSource::selectedTrack)
+        {
+            if (const auto* track = getSelectedTrack())
+            {
+                const int index = allTracks.indexOf(const_cast<te::AudioTrack*>(track));
+                if (index >= 0)
+                    bits.setBit(index);
+            }
+            if (bits.isZero())
+            {
+                renderProgress = {};
+                return false;
+            }
+        }
+        else
+        {
+            bits.setRange(0, allTracks.size(), true);
+        }
+        addRender(safeName, bits, request.includeMasterEffects);
+    }
+
+    totalRenderCount = pendingRenders.size();
+    if (totalRenderCount == 0)
+    {
+        renderProgress = {};
+        return false;
+    }
+    notifyRenderChanged();
+    startNextRender();
+    return true;
+}
+
+void EditHolder::startNextRender()
+{
+    if (edit == nullptr || pendingRenders.empty())
+    {
+        renderHandle.reset();
+        renderProgress = { 1.0f, "Render complete", false, false };
+        renderResult.success = true;
+        notifyRenderChanged();
+        return;
+    }
+
+    auto pending = pendingRenders.front();
+    pendingRenders.erase(pendingRenders.begin());
+    te::Renderer::Parameters parameters(*edit);
+    parameters.destFile = pending.file;
+    parameters.audioFormat = edit->engine.getAudioFileFormatManager().getWavFormat();
+    parameters.bitDepth = activeRenderRequest.bitDepth;
+    parameters.sampleRateForAudio = activeRenderRequest.sampleRate;
+    parameters.blockSizeForAudio = edit->engine.getDeviceManager().getBlockSize();
+    parameters.tracksToDo = pending.tracks;
+    parameters.canRenderInMono = true;
+    parameters.mustRenderInMono = !activeRenderRequest.stereo;
+    parameters.usePlugins = true;
+    parameters.useMasterPlugins = pending.masterEffects;
+    parameters.ditheringEnabled = activeRenderRequest.dither;
+    parameters.endAllowance = tracktion::TimeDuration::fromSeconds(activeRenderRequest.tailSeconds);
+    if (activeRenderRequest.range == RenderRange::loop && !getLoopRange().isEmpty())
+        parameters.time = getLoopRange();
+    else if (activeRenderRequest.range == RenderRange::selection && getSelectedClip() != nullptr)
+        parameters.time = getSelectedClip()->getPosition().time;
+    else
+        parameters.time = { tracktion::TimePosition(), edit->getLength() };
+
+    renderProgress.status = "Rendering " + pending.file.getFileName();
+    const auto alive = renderOwnerAlive;
+    const auto generation = renderGeneration;
+    renderHandle = te::EditRenderer::render(std::move(parameters),
+        [this, alive, generation, file = pending.file](auto result)
+        {
+            juce::MessageManager::callAsync([this, alive, generation, file, completion = std::move(result)]() mutable
+            {
+                if (!*alive || generation != renderGeneration)
+                    return;
+                renderHandle.reset();
+                if (!completion)
+                {
+                    renderProgress = { 0.0f, "Render failed", false, false };
+                    renderResult.success = false;
+                    renderResult.error = juce::String(completion.error());
+                    file.deleteFile();
+                    pendingRenders.clear();
+                    notifyRenderChanged();
+                    return;
+                }
+                renderResult.files.add(file);
+                ++completedRenderCount;
+                startNextRender();
+            });
+        });
+}
+
+void EditHolder::cancelRender()
+{
+    if (!renderProgress.running)
+        return;
+    ++renderGeneration;
+    if (renderHandle != nullptr)
+        renderHandle->cancel();
+    renderHandle.reset();
+    pendingRenders.clear();
+    for (const auto& file : renderResult.files)
+        file.deleteFile();
+    renderResult.files.clear();
+    renderResult.cancelled = true;
+    renderProgress = { 0.0f, "Render cancelled", false, false };
+    notifyRenderChanged();
+}
+
+RenderProgress EditHolder::getRenderProgress() const
+{
+    auto progress = renderProgress;
+    if (progress.running && renderHandle != nullptr && totalRenderCount > 0)
+        progress.proportion = static_cast<float>((static_cast<double>(completedRenderCount)
+            + renderHandle->getProgress()) / static_cast<double>(totalRenderCount));
+    return progress;
+}
+
 void EditHolder::timerCallback()
 {
     if (edit != nullptr && edit->getTransport().isPlaying())
     {
         notifyTransportChanged();
     }
+
+    if (renderProgress.running && renderHandle != nullptr)
+        notifyRenderChanged();
 
     if (edit != nullptr && ++autosaveTicks >= 30 * 60)
     {
@@ -1201,6 +1825,7 @@ void EditHolder::persistMidiLearnMappings()
 
 void EditHolder::notifyEditChanged()
 {
+    rebuildMeterConnections();
     listeners.call([](Listener& listener) { listener.editChanged(); });
 }
 
@@ -1212,4 +1837,56 @@ void EditHolder::notifyTransportChanged()
 void EditHolder::notifySelectionChanged()
 {
     listeners.call([](Listener& listener) { listener.selectionChanged(); });
+}
+
+void EditHolder::notifyRenderChanged()
+{
+    listeners.call([](Listener& listener) { listener.renderChanged(); });
+}
+
+void EditHolder::synchroniseVolumeParameters()
+{
+    if (edit == nullptr)
+        return;
+    for (auto* track : te::getAudioTracks(*edit))
+        if (auto* volume = track->getVolumePlugin())
+        {
+            const auto value = volume->volume.get();
+            volume->volParam->setParameter(value, juce::sendNotification);
+            volume->panParam->setParameter(volume->pan.get(), juce::sendNotification);
+        }
+    if (auto master = edit->getMasterVolumePlugin())
+        master->volParam->setParameter(master->volume.get(), juce::sendNotification);
+}
+
+void EditHolder::rebuildMeterConnections()
+{
+    if (edit == nullptr)
+    {
+        clearMeterConnections();
+        return;
+    }
+
+    std::set<uint64_t> liveIDs;
+    for (auto* track : te::getAudioTracks(*edit))
+    {
+        if (track == nullptr)
+            continue;
+        const auto id = track->itemID.getRawID();
+        liveIDs.insert(id);
+        if (meterConnections.find(id) == meterConnections.end())
+            if (auto* meter = track->getLevelMeterPlugin())
+                meterConnections[id] = std::make_unique<MeterConnection>(track->itemID, meter);
+    }
+
+    for (auto it = meterConnections.begin(); it != meterConnections.end();)
+        if (liveIDs.find(it->first) == liveIDs.end())
+            it = meterConnections.erase(it);
+        else
+            ++it;
+}
+
+void EditHolder::clearMeterConnections()
+{
+    meterConnections.clear();
 }

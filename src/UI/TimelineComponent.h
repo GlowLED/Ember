@@ -20,8 +20,11 @@ public:
     void mouseDrag(const juce::MouseEvent& event) override;
     void mouseUp(const juce::MouseEvent& event) override;
     void mouseDoubleClick(const juce::MouseEvent& event) override;
+    void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
     bool keyPressed(const juce::KeyPress& key) override;
     void timerCallback() override;
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override
+    { return std::make_unique<juce::AccessibilityHandler>(*this, juce::AccessibilityRole::group); }
 
     bool isInterestedInFileDrag(const juce::StringArray& files) override;
     void filesDropped(const juce::StringArray& files, int x, int y) override;
@@ -37,10 +40,15 @@ private:
 
     double pixelsPerSecond = 100.0;
     double pixelsPerTrack = 60.0;
-    int trackHeaderWidth = 150;
+    int trackHeaderWidth = 176;
     int rulerHeight = 30;
-    enum class DragMode { none, move, trimStart, trimEnd, fadeIn, fadeOut };
+    enum class Tool { select, range, draw, split, mute };
+    enum class DragMode { none, move, trimStart, trimEnd, fadeIn, fadeOut, range };
+    Tool activeTool = Tool::select;
     DragMode dragMode = DragMode::none;
+    double horizontalOffsetSeconds = 0.0;
+    double verticalOffsetPixels = 0.0;
+    tracktion::TimePosition rangeAnchor;
     tracktion::TimePosition dragAnchorTime;
     tracktion::TimeRange originalClipRange;
     juce::AudioFormatManager audioFormatManager;
@@ -55,6 +63,8 @@ private:
     void drawTrackHeaders(juce::Graphics& g, juce::Rectangle<int> bounds);
     void drawClips(juce::Graphics& g, juce::Rectangle<int> bounds);
     void drawPlayhead(juce::Graphics& g, juce::Rectangle<int> bounds);
+    void drawOverview(juce::Graphics& g);
+    void selectToolAt(int x);
     te::Clip* findClipAt(juce::Point<int> point) const;
     juce::Rectangle<int> getClipBounds(const te::Clip& clip, int trackIndex) const;
     juce::AudioThumbnail* getThumbnail(te::WaveAudioClip&);

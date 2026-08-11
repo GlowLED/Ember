@@ -10,6 +10,28 @@ juce_add_gui_app(${TARGET_NAME}
 
 juce_generate_juce_header(${TARGET_NAME})
 
+juce_add_binary_data(EmberAssets
+    HEADER_NAME EmberAssets.h
+    NAMESPACE EmberAssets
+    SOURCES
+        ../assets/fonts/AtkinsonHyperlegible-Regular.ttf
+        ../assets/fonts/AtkinsonHyperlegible-Bold.ttf
+        ../assets/fonts/IBMPlexMono-Regular.ttf
+        ../assets/icons/play.svg
+        ../assets/icons/square.svg
+        ../assets/icons/circle.svg
+        ../assets/icons/repeat-2.svg
+        ../assets/icons/undo-2.svg
+        ../assets/icons/redo-2.svg
+        ../assets/icons/panel-left.svg
+        ../assets/icons/panel-right.svg
+        ../assets/icons/panel-bottom.svg
+        ../assets/icons/maximize-2.svg
+        ../assets/icons/search.svg
+        ../assets/icons/audio-waveform.svg
+        ../assets/icons/sliders-horizontal.svg
+)
+
 target_sources(${TARGET_NAME}
     PRIVATE
         Main.cpp
@@ -35,6 +57,17 @@ target_sources(${TARGET_NAME}
         UI/InspectorComponent.cpp
         UI/PianoRollComponent.h
         UI/PianoRollComponent.cpp
+        UI/AudioEditorComponent.h
+        UI/AudioEditorComponent.cpp
+        UI/LowerZoneComponent.h
+        UI/LowerZoneComponent.cpp
+        UI/MixerComponent.h
+        UI/MixerComponent.cpp
+        UI/StatusBarComponent.h
+        UI/StatusBarComponent.cpp
+        UI/EmberCommands.h
+        UI/ExportDialogComponent.h
+        UI/ExportDialogComponent.cpp
         Plugins/SimpleSynth.h
         Plugins/EmberEffects.h
         Plugins/EmberEffects.cpp
@@ -50,6 +83,7 @@ target_compile_definitions(${TARGET_NAME} PRIVATE
 )
 
 target_link_libraries(${TARGET_NAME} PRIVATE
+    EmberAssets
     tracktion::tracktion_core
     tracktion::tracktion_engine
     tracktion::tracktion_graph

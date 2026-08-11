@@ -1,5 +1,6 @@
 #include <JuceHeader.h>
 #include "Engine/EmberEngine.h"
+#include "Engine/EditHolder.h"
 #include "Plugins/EmberEffects.h"
 
 namespace
@@ -88,6 +89,77 @@ namespace
             }
         }
     } effectTests;
+
+    class EditHolderModelTests : public juce::UnitTest
+    {
+    public:
+        EditHolderModelTests() : juce::UnitTest("Ember command model", "Ember") {}
+
+        void runTest() override
+        {
+            EmberEngine engine;
+            EditHolder holder(engine);
+
+            beginTest("Track roles and colours persist through project save and load");
+            auto* bus = holder.addTypedTrack(TrackRole::bus, "Music Bus");
+            expect(bus != nullptr);
+            if (bus == nullptr)
+                return;
+            const auto colour = juce::Colour(0xff829ac7);
+            expect(holder.setTrackColour(bus->itemID, colour));
+            expectEquals(static_cast<int>(holder.getTrackRole(bus->itemID)), static_cast<int>(TrackRole::bus));
+            expect(holder.getTrackColour(bus->itemID).getARGB() == colour.getARGB());
+
+            const auto project = juce::File::createTempFile(".ember");
+            expect(holder.saveEdit(project));
+            holder.loadEdit(project.withFileExtension("ember"));
+            bool foundBus = false;
+            for (const auto& track : holder.getTrackUiStates())
+                if (track.name == "Music Bus")
+                {
+                    foundBus = true;
+                    expectEquals(static_cast<int>(track.role), static_cast<int>(TrackRole::bus));
+                    expect(track.colour.getARGB() == colour.getARGB());
+                }
+            expect(foundBus);
+            project.withFileExtension("ember").deleteFile();
+
+            beginTest("Mixer changes use the shared undo manager");
+            auto states = holder.getTrackUiStates();
+            expect(!states.empty());
+            if (!states.empty())
+            {
+                const auto id = states.front().id;
+                const auto original = states.front().volumeDb;
+                expect(holder.setTrackVolumeDb(id, -9.0f));
+                expectWithinAbsoluteError(holder.getTrackUiStates().front().volumeDb, -9.0f, 0.11f);
+                holder.undo();
+                expectWithinAbsoluteError(holder.getTrackUiStates().front().volumeDb, original, 0.11f);
+            }
+
+            beginTest("Automation points are persistent and undo-aware");
+            states = holder.getTrackUiStates();
+            if (!states.empty())
+            {
+                const auto targets = holder.getAutomationTargets(states.front().id);
+                expect(!targets.empty());
+                if (!targets.empty())
+                {
+                    expect(holder.addAutomationPoint(targets.front(),
+                        tracktion::TimePosition::fromSeconds(1.0), 0.5f, 0.25f));
+                    expectEquals(static_cast<int>(holder.getAutomationPoints(targets.front()).size()), 1);
+                    holder.undo();
+                    expect(holder.getAutomationPoints(targets.front()).empty());
+                }
+            }
+
+            beginTest("Render request exposes production defaults");
+            RenderRequest request;
+            expectEquals(request.bitDepth, 24);
+            expectWithinAbsoluteError(request.sampleRate, 48000.0, 0.1);
+            expect(request.stereo && request.includeMasterEffects);
+        }
+    } editHolderModelTests;
 }
 
 int main()

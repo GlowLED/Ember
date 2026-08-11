@@ -3,13 +3,14 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "../Engine/EditHolder.h"
+#include "EmberCommands.h"
 
 class TransportBar : public juce::Component,
                      public juce::Button::Listener,
                      private EditHolder::Listener
 {
 public:
-    TransportBar(EditHolder& editHolder);
+    TransportBar(EditHolder& editHolder, juce::ApplicationCommandManager&);
     ~TransportBar() override;
 
     void paint(juce::Graphics& g) override;
@@ -18,6 +19,7 @@ public:
 
 private:
     EditHolder& editHolder;
+    juce::ApplicationCommandManager& commandManager;
 
     juce::TextButton playButton { "Play" };
     juce::TextButton stopButton { "Stop" };
@@ -26,6 +28,12 @@ private:
     juce::TextButton undoButton { "Undo" };
     juce::TextButton redoButton { "Redo" };
     juce::ToggleButton metronomeButton { "Click" };
+    juce::TextButton inspectorButton { "Inspector" };
+    juce::TextButton editorButton { "Editor" };
+    juce::TextButton browserButton { "Browser" };
+    juce::TextButton mixerButton { "Mixer" };
+    juce::ComboBox timeFormat;
+    juce::ComboBox snapGrid;
 
     juce::Label positionLabel;
     juce::Label tempoLabel { {}, "BPM" };
@@ -34,6 +42,7 @@ private:
     void updateButtons();
     void updatePosition();
     void transportChanged() override;
+    void invoke(juce::CommandID);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TransportBar)
 };

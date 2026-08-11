@@ -4,6 +4,7 @@
 PianoRollComponent::PianoRollComponent(EditHolder& holder)
     : editHolder(holder)
 {
+    setTitle("Piano Roll MIDI editor");
     editHolder.addListener(this);
 }
 
