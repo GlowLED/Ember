@@ -44,8 +44,19 @@ private:
     int rulerHeight = 30;
     enum class Tool { select, range, draw, split, mute };
     enum class DragMode { none, move, trimStart, trimEnd, fadeIn, fadeOut, range };
+    struct TrackDragState
+    {
+        te::EditItemID trackID;
+        juce::Point<int> mouseDownPosition;
+        int sourceIndex = -1;
+        int insertionSlot = -1;
+        int pointerY = 0;
+        int grabOffsetY = 0;
+        bool active = false;
+    };
     Tool activeTool = Tool::select;
     DragMode dragMode = DragMode::none;
+    TrackDragState trackDrag;
     double horizontalOffsetSeconds = 0.0;
     double verticalOffsetPixels = 0.0;
     tracktion::TimePosition rangeAnchor;
@@ -58,9 +69,17 @@ private:
     tracktion::TimePosition getTimeFromX(int x) const;
     int getXFromTime(tracktion::TimePosition time) const;
     int getTrackFromY(int y) const;
+    double getMaxVerticalOffset() const;
+    juce::Rectangle<int> getTrackHeaderBounds(int trackIndex) const;
+    juce::Rectangle<int> getTrackNameBounds(int trackIndex) const;
+    juce::Rectangle<int> getTrackControlsBounds(int trackIndex) const;
+    int getTrackInsertionSlot(int y, int trackCount) const;
+    void updateTrackDrag(int pointerY);
+    void clearTrackDrag();
 
     void drawTimeRuler(juce::Graphics& g, juce::Rectangle<int> bounds);
     void drawTrackHeaders(juce::Graphics& g, juce::Rectangle<int> bounds);
+    void drawTrackDragOverlay(juce::Graphics& g);
     void drawClips(juce::Graphics& g, juce::Rectangle<int> bounds);
     void drawPlayhead(juce::Graphics& g, juce::Rectangle<int> bounds);
     void drawOverview(juce::Graphics& g);

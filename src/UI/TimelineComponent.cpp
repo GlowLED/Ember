@@ -2,6 +2,13 @@
 #include "EmberLookAndFeel.h"
 #include <array>
 
+namespace
+{
+constexpr int trackDragThreshold = 4;
+constexpr int trackDragEdgeZone = 32;
+constexpr double maxTrackDragScrollPerTick = 12.0;
+}
+
 TimelineComponent::TimelineComponent(EditHolder& eh)
     : editHolder(eh)
 {
@@ -38,6 +45,7 @@ void TimelineComponent::paint(juce::Graphics& g)
     drawClips(g, bounds);
     drawPlayhead(g, bounds);
     drawOverview(g);
+    drawTrackDragOverlay(g);
 }
 
 void TimelineComponent::resized()
@@ -50,6 +58,7 @@ void TimelineComponent::mouseDown(const juce::MouseEvent& event)
     if (edit == nullptr)
         return;
 
+    clearTrackDrag();
     grabKeyboardFocus();
 
     if (event.y < rulerHeight && event.mods.isLeftButtonDown())
@@ -67,16 +76,33 @@ void TimelineComponent::mouseDown(const juce::MouseEvent& event)
     if (event.x < trackHeaderWidth)
     {
         const int trackIndex = getTrackFromY(event.y - rulerHeight);
-        auto tracks = te::getAudioTracks(*edit);
+        auto tracks = editHolder.getAudioTracks();
         if (juce::isPositiveAndBelow(trackIndex, tracks.size()))
         {
             editHolder.selectTrack(tracks[trackIndex]->itemID);
-            const int controlX = event.x - (trackHeaderWidth - 88);
-            if (controlX >= 0 && event.y % static_cast<int>(pixelsPerTrack) >= static_cast<int>(pixelsPerTrack) - 28)
+            auto controls = getTrackControlsBounds(trackIndex);
+            for (int control = 0; control < 3; ++control)
             {
-                if (controlX < 28) editHolder.toggleSelectedTrackMute();
-                else if (controlX < 56) editHolder.toggleSelectedTrackSolo();
+                const auto button = controls.removeFromLeft(28).reduced(2);
+                if (!button.contains(event.getPosition()))
+                    continue;
+
+                if (control == 0) editHolder.toggleSelectedTrackMute();
+                else if (control == 1) editHolder.toggleSelectedTrackSolo();
                 else editHolder.toggleSelectedTrackArm();
+                return;
+            }
+
+            const auto trackBounds = getTrackHeaderBounds(trackIndex);
+            const bool isColourStrip = event.x < 8 && trackBounds.contains(event.getPosition());
+            if (event.mods.isLeftButtonDown()
+                && (isColourStrip || getTrackNameBounds(trackIndex).contains(event.getPosition())))
+            {
+                trackDrag.trackID = tracks[trackIndex]->itemID;
+                trackDrag.mouseDownPosition = event.getPosition();
+                trackDrag.sourceIndex = trackIndex;
+                trackDrag.pointerY = event.y;
+                trackDrag.grabOffsetY = event.y - trackBounds.getY();
             }
         }
         return;
@@ -98,7 +124,7 @@ void TimelineComponent::mouseDown(const juce::MouseEvent& event)
         }
         originalClipRange = clip->getPosition().time;
         dragAnchorTime = clickTime;
-        auto tracks = te::getAudioTracks(*edit);
+        auto tracks = editHolder.getAudioTracks();
         const int trackIndex = tracks.indexOf(dynamic_cast<te::AudioTrack*>(clip->getTrack()));
         const auto bounds = getClipBounds(*clip, trackIndex);
         constexpr int handle = 8;
@@ -136,6 +162,24 @@ void TimelineComponent::mouseDrag(const juce::MouseEvent& event)
     if (edit == nullptr)
         return;
 
+    if (trackDrag.trackID.isValid() && event.mods.isLeftButtonDown())
+    {
+        trackDrag.pointerY = event.y;
+        if (!trackDrag.active
+            && event.getPosition().getDistanceFrom(trackDrag.mouseDownPosition) >= trackDragThreshold)
+        {
+            trackDrag.active = true;
+            setMouseCursor(juce::MouseCursor::DraggingHandCursor);
+        }
+
+        if (trackDrag.active)
+        {
+            updateTrackDrag(event.y);
+            repaint();
+        }
+        return;
+    }
+
     if (event.mods.isLeftButtonDown() && dragMode != DragMode::none)
     {
         const auto current = getTimeFromX(event.x - trackHeaderWidth);
@@ -168,8 +212,26 @@ void TimelineComponent::mouseDrag(const juce::MouseEvent& event)
     }
 }
 
-void TimelineComponent::mouseUp(const juce::MouseEvent&)
+void TimelineComponent::mouseUp(const juce::MouseEvent& event)
 {
+    if (trackDrag.trackID.isValid())
+    {
+        const auto trackID = trackDrag.trackID;
+        const int sourceIndex = trackDrag.sourceIndex;
+        const bool shouldCommit = trackDrag.active;
+        if (shouldCommit)
+            updateTrackDrag(event.y);
+        const int insertionSlot = trackDrag.insertionSlot;
+        clearTrackDrag();
+
+        if (shouldCommit && insertionSlot >= 0)
+        {
+            const int targetIndex = insertionSlot > sourceIndex ? insertionSlot - 1 : insertionSlot;
+            editHolder.reorderTrack(trackID, targetIndex);
+        }
+        return;
+    }
+
     dragMode = DragMode::none;
 }
 
@@ -203,13 +265,20 @@ void TimelineComponent::mouseWheelMove(const juce::MouseEvent& event, const juce
     }
     else
     {
-        verticalOffsetPixels = juce::jmax(0.0, verticalOffsetPixels - wheel.deltaY * 240.0);
+        verticalOffsetPixels = juce::jlimit(0.0, getMaxVerticalOffset(),
+                                            verticalOffsetPixels - wheel.deltaY * 240.0);
     }
+    verticalOffsetPixels = juce::jlimit(0.0, getMaxVerticalOffset(), verticalOffsetPixels);
     repaint();
 }
 
 bool TimelineComponent::keyPressed(const juce::KeyPress& key)
 {
+    if (trackDrag.trackID.isValid() && key == juce::KeyPress::escapeKey)
+    {
+        clearTrackDrag();
+        return true;
+    }
     if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey)
         return editHolder.deleteSelectedClip();
     if (key.getTextCharacter() == 's' || key.getTextCharacter() == 'S')
@@ -250,7 +319,7 @@ void TimelineComponent::filesDropped(const juce::StringArray& files, int x, int 
         const auto extension = file.getFileExtension().toLowerCase();
         if ((extension == ".mid" || extension == ".midi") && editHolder.getEdit() != nullptr)
         {
-            const auto tracks = te::getAudioTracks(*editHolder.getEdit());
+            const auto tracks = editHolder.getAudioTracks();
             if (juce::isPositiveAndBelow(trackIndex, tracks.size()))
                 editHolder.selectTrack(tracks[trackIndex]->itemID);
         }
@@ -264,7 +333,36 @@ void TimelineComponent::filesDropped(const juce::StringArray& files, int x, int 
 
 void TimelineComponent::timerCallback()
 {
-    if (editHolder.isPlaying())
+    if (trackDrag.active)
+    {
+        const int top = rulerHeight;
+        const int bottom = getHeight();
+        double scrollDelta = 0.0;
+
+        if (trackDrag.pointerY < top + trackDragEdgeZone)
+        {
+            const auto strength = juce::jlimit(0.0, 1.0,
+                static_cast<double>(top + trackDragEdgeZone - trackDrag.pointerY) / trackDragEdgeZone);
+            scrollDelta = -maxTrackDragScrollPerTick * strength;
+        }
+        else if (trackDrag.pointerY > bottom - trackDragEdgeZone)
+        {
+            const auto strength = juce::jlimit(0.0, 1.0,
+                static_cast<double>(trackDrag.pointerY - (bottom - trackDragEdgeZone)) / trackDragEdgeZone);
+            scrollDelta = maxTrackDragScrollPerTick * strength;
+        }
+
+        if (scrollDelta != 0.0)
+        {
+            const auto previousOffset = verticalOffsetPixels;
+            verticalOffsetPixels = juce::jlimit(0.0, getMaxVerticalOffset(),
+                                                verticalOffsetPixels + scrollDelta);
+            if (std::abs(verticalOffsetPixels - previousOffset) > 0.001)
+                updateTrackDrag(trackDrag.pointerY);
+        }
+        repaint();
+    }
+    else if (editHolder.isPlaying())
         repaint();
 }
 
@@ -277,6 +375,7 @@ void TimelineComponent::setHorizontalZoom(double ppSecond)
 void TimelineComponent::setVerticalZoom(double ppTrack)
 {
     pixelsPerTrack = ppTrack;
+    verticalOffsetPixels = juce::jlimit(0.0, getMaxVerticalOffset(), verticalOffsetPixels);
     repaint();
 }
 
@@ -299,7 +398,7 @@ te::Clip* TimelineComponent::findClipAt(juce::Point<int> point) const
     auto* edit = editHolder.getEdit();
     if (edit == nullptr || point.x < trackHeaderWidth || point.y < rulerHeight)
         return nullptr;
-    auto tracks = te::getAudioTracks(*edit);
+    auto tracks = editHolder.getAudioTracks();
     const int trackIndex = getTrackFromY(point.y - rulerHeight);
     if (!juce::isPositiveAndBelow(trackIndex, tracks.size()))
         return nullptr;
@@ -317,6 +416,56 @@ int TimelineComponent::getXFromTime(tracktion::TimePosition time) const
 int TimelineComponent::getTrackFromY(int y) const
 {
     return static_cast<int>((y + verticalOffsetPixels) / pixelsPerTrack);
+}
+
+double TimelineComponent::getMaxVerticalOffset() const
+{
+    auto* edit = editHolder.getEdit();
+    const int trackCount = edit != nullptr ? editHolder.getAudioTracks().size() : 0;
+    const double viewportHeight = static_cast<double>(juce::jmax(0, getHeight() - rulerHeight));
+    return juce::jmax(0.0, trackCount * pixelsPerTrack - viewportHeight);
+}
+
+juce::Rectangle<int> TimelineComponent::getTrackHeaderBounds(int trackIndex) const
+{
+    return { 0,
+             rulerHeight + static_cast<int>(trackIndex * pixelsPerTrack - verticalOffsetPixels),
+             trackHeaderWidth,
+             static_cast<int>(pixelsPerTrack) };
+}
+
+juce::Rectangle<int> TimelineComponent::getTrackNameBounds(int trackIndex) const
+{
+    auto bounds = getTrackHeaderBounds(trackIndex).reduced(10, 3);
+    return bounds.removeFromTop(24);
+}
+
+juce::Rectangle<int> TimelineComponent::getTrackControlsBounds(int trackIndex) const
+{
+    return getTrackHeaderBounds(trackIndex).removeFromBottom(27).removeFromRight(88);
+}
+
+int TimelineComponent::getTrackInsertionSlot(int y, int trackCount) const
+{
+    const double contentY = y - rulerHeight + verticalOffsetPixels;
+    const int slot = static_cast<int>(std::floor(contentY / pixelsPerTrack + 0.5));
+    return juce::jlimit(0, trackCount, slot);
+}
+
+void TimelineComponent::updateTrackDrag(int pointerY)
+{
+    trackDrag.pointerY = pointerY;
+    if (editHolder.getEdit() != nullptr)
+        trackDrag.insertionSlot = getTrackInsertionSlot(pointerY, editHolder.getAudioTracks().size());
+}
+
+void TimelineComponent::clearTrackDrag()
+{
+    const bool needsRepaint = trackDrag.trackID.isValid();
+    trackDrag = {};
+    setMouseCursor(juce::MouseCursor::NormalCursor);
+    if (needsRepaint)
+        repaint();
 }
 
 void TimelineComponent::drawTimeRuler(juce::Graphics& g, juce::Rectangle<int> bounds)
@@ -388,16 +537,12 @@ void TimelineComponent::drawTrackHeaders(juce::Graphics& g, juce::Rectangle<int>
     if (edit == nullptr)
         return;
 
-    auto audioTracks = te::getAudioTracks(*edit);
+    auto audioTracks = editHolder.getAudioTracks();
     int trackIndex = 0;
 
     for (auto* track : audioTracks)
     {
-        auto trackBounds = juce::Rectangle<int>(
-            bounds.getX(),
-            bounds.getY() + static_cast<int>(trackIndex * pixelsPerTrack - verticalOffsetPixels),
-            bounds.getWidth(),
-            static_cast<int>(pixelsPerTrack));
+        const auto trackBounds = getTrackHeaderBounds(trackIndex);
 
         const bool selected = track->itemID == editHolder.getSelectedTrackID();
         g.setColour(selected ? EmberColours::smoke.brighter(0.08f) : EmberColours::smoke);
@@ -410,8 +555,8 @@ void TimelineComponent::drawTrackHeaders(juce::Graphics& g, juce::Rectangle<int>
         g.setColour(editHolder.getTrackColour(track->itemID));
         g.fillRect(trackBounds.getX(), trackBounds.getY(), 4, trackBounds.getHeight());
         g.setColour(EmberColours::bone);
-        g.drawText(track->getName(), trackBounds.reduced(10, 3).removeFromTop(24), juce::Justification::centredLeft);
-        auto controls = trackBounds.removeFromBottom(27).removeFromRight(88);
+        g.drawText(track->getName(), getTrackNameBounds(trackIndex), juce::Justification::centredLeft);
+        auto controls = getTrackControlsBounds(trackIndex);
         const std::array<juce::String, 3> labels { "M", "S", "R" };
         const std::array<bool, 3> states { track->isMuted(false), track->isSolo(false), editHolder.isTrackArmed(trackIndex) };
         for (int control = 0; control < 3; ++control)
@@ -424,8 +569,55 @@ void TimelineComponent::drawTrackHeaders(juce::Graphics& g, juce::Rectangle<int>
             g.drawText(labels[static_cast<size_t>(control)], button, juce::Justification::centred);
         }
 
+        if (trackDrag.active && track->itemID == trackDrag.trackID)
+        {
+            g.setColour(EmberColours::soot.withAlpha(0.58f));
+            g.fillRect(trackBounds);
+        }
+
         trackIndex++;
     }
+}
+
+void TimelineComponent::drawTrackDragOverlay(juce::Graphics& g)
+{
+    auto* edit = editHolder.getEdit();
+    if (!trackDrag.active || edit == nullptr)
+        return;
+
+    auto* track = dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, trackDrag.trackID));
+    if (track == nullptr)
+        return;
+
+    juce::Graphics::ScopedSaveState savedState(g);
+    g.reduceClipRegion(0, rulerHeight, getWidth(), juce::jmax(0, getHeight() - rulerHeight));
+
+    if (trackDrag.insertionSlot >= 0)
+    {
+        const int insertionY = rulerHeight
+            + static_cast<int>(trackDrag.insertionSlot * pixelsPerTrack - verticalOffsetPixels);
+        g.setColour(EmberColours::ember);
+        g.fillRect(0, insertionY - 1, getWidth(), 3);
+    }
+
+    const auto ghostBounds = juce::Rectangle<int>(
+        0,
+        trackDrag.pointerY - trackDrag.grabOffsetY,
+        trackHeaderWidth,
+        static_cast<int>(pixelsPerTrack));
+
+    g.setColour(juce::Colours::black.withAlpha(0.35f));
+    g.fillRect(ghostBounds.translated(3, 3));
+    g.setColour(EmberColours::smoke.brighter(0.08f).withAlpha(0.92f));
+    g.fillRect(ghostBounds);
+    g.setColour(EmberColours::ember.withAlpha(0.9f));
+    g.drawRect(ghostBounds, 2);
+    g.setColour(editHolder.getTrackColour(track->itemID).withAlpha(0.95f));
+    g.fillRect(ghostBounds.getX(), ghostBounds.getY(), 4, ghostBounds.getHeight());
+    g.setColour(EmberColours::bone);
+    g.setFont(juce::Font(juce::FontOptions(12.0f)));
+    g.drawText(track->getName(), ghostBounds.reduced(10, 3).removeFromTop(24),
+               juce::Justification::centredLeft);
 }
 
 void TimelineComponent::drawClips(juce::Graphics& g, juce::Rectangle<int> bounds)
@@ -434,7 +626,7 @@ void TimelineComponent::drawClips(juce::Graphics& g, juce::Rectangle<int> bounds
     if (edit == nullptr)
         return;
 
-    auto audioTracks = te::getAudioTracks(*edit);
+    auto audioTracks = editHolder.getAudioTracks();
     int trackIndex = 0;
 
     for (auto* track : audioTracks)
@@ -537,7 +729,7 @@ void TimelineComponent::drawOverview(juce::Graphics& g)
     g.setColour(EmberColours::coal.withAlpha(0.9f));
     g.fillRoundedRectangle(overview.toFloat(), 3.5f);
     double projectEnd = 10.0;
-    for (auto* track : te::getAudioTracks(*edit))
+    for (auto* track : editHolder.getAudioTracks())
         for (auto* clip : track->getClips())
             projectEnd = juce::jmax(projectEnd, clip->getPosition().getEnd().inSeconds());
     const auto visibleLength = static_cast<double>(getWidth() - trackHeaderWidth) / pixelsPerSecond;

@@ -124,6 +124,7 @@ public:
     juce::File getCurrentFile() const { return currentFile; }
 
     te::Edit* getEdit() const { return edit.get(); }
+    juce::Array<te::AudioTrack*> getAudioTracks() const;
     EmberEngine& getEngine() { return emberEngine; }
 
     void play();
@@ -166,6 +167,7 @@ public:
     te::AudioTrack* addTypedTrack(TrackRole role, const juce::String& name = {});
     bool deleteSelectedTrack();
     bool renameTrack(te::EditItemID trackID, const juce::String& name);
+    bool reorderTrack(te::EditItemID trackID, int targetIndex);
     std::vector<TrackUiState> getTrackUiStates() const;
     TrackRole getTrackRole(te::EditItemID trackID) const;
     bool setTrackRole(te::EditItemID trackID, TrackRole role);
@@ -278,6 +280,7 @@ private:
     void notifyTransportChanged();
     void notifySelectionChanged();
     te::AudioTrack* getTrackAt(int trackIndex) const;
+    int getNextTrackOrder() const;
     void beginTransaction(const juce::String& name);
     void handleIncomingMidiMessage(juce::MidiInput*, const juce::MidiMessage&) override;
     void handleAsyncUpdate() override;

@@ -89,7 +89,7 @@ ContentBrowser::ContentBrowser(EditHolder& holder)
                     return;
                 ensureTrackSelected();
                 auto* edit = editHolder.getEdit();
-                auto tracks = edit != nullptr ? te::getAudioTracks(*edit) : juce::Array<te::AudioTrack*>();
+                auto tracks = edit != nullptr ? editHolder.getAudioTracks() : juce::Array<te::AudioTrack*>();
                 const int index = tracks.indexOf(editHolder.getSelectedTrack());
                 editHolder.importAudioFile(file, juce::jmax(0, index), editHolder.getPosition());
             });
@@ -205,7 +205,7 @@ void ContentBrowser::listBoxItemDoubleClicked(int row, const juce::MouseEvent&)
     if (item.pluginType == "audioFile")
     {
         ensureTrackSelected();
-        const auto tracks = te::getAudioTracks(*editHolder.getEdit());
+        const auto tracks = editHolder.getAudioTracks();
         editHolder.importAudioFile(juce::File(item.presetID), tracks.indexOf(editHolder.getSelectedTrack()), editHolder.getPosition());
         return;
     }
@@ -305,7 +305,7 @@ void ContentBrowser::ensureTrackSelected()
         return;
     if (auto* edit = editHolder.getEdit())
     {
-        auto tracks = te::getAudioTracks(*edit);
+        auto tracks = editHolder.getAudioTracks();
         if (!tracks.isEmpty())
             editHolder.selectTrack(tracks.getFirst()->itemID);
         else

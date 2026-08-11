@@ -184,7 +184,7 @@ void InspectorComponent::refresh()
             case TrackRole::returnTrack: roleName = "RETURN"; break;
         }
     }
-    typeLabel.setText(track != nullptr ? roleName + "  •  Track " + juce::String(te::getAudioTracks(*editHolder.getEdit()).indexOf(track) + 1)
+    typeLabel.setText(track != nullptr ? roleName + "  •  Track " + juce::String(editHolder.getAudioTracks().indexOf(track) + 1)
                                        : "Select a track or clip", juce::dontSendNotification);
 
     pluginIDs.clear();
@@ -233,7 +233,7 @@ void InspectorComponent::refresh()
     {
         muteButton.setToggleState(track->isMuted(false), juce::dontSendNotification);
         soloButton.setToggleState(track->isSolo(false), juce::dontSendNotification);
-        auto tracks = te::getAudioTracks(*editHolder.getEdit());
+        auto tracks = editHolder.getAudioTracks();
         armButton.setToggleState(editHolder.isTrackArmed(tracks.indexOf(track)), juce::dontSendNotification);
     }
 }

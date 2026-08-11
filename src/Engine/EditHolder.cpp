@@ -1,5 +1,7 @@
 #include "EditHolder.h"
+#include <algorithm>
 #include <array>
+#include <limits>
 #include <set>
 #include "../Plugins/EmberEffects.h"
 #include "../Content/StarterContent.h"
@@ -9,6 +11,7 @@ namespace
 {
     const juce::Identifier emberRoleProperty { "emberRole" };
     const juce::Identifier emberColourProperty { "emberColour" };
+    const juce::Identifier emberTrackOrderProperty { "emberTrackOrder" };
 
     juce::String roleToString(TrackRole role)
     {
@@ -132,7 +135,7 @@ bool EditHolder::saveEdit(const juce::File& file)
 {
     if (edit != nullptr)
     {
-        for (auto* track : te::getAudioTracks(*edit))
+        for (auto* track : getAudioTracks())
         {
             if (!track->state.hasProperty(emberRoleProperty))
                 track->state.setProperty(emberRoleProperty, roleToString(getTrackRole(track->itemID)), nullptr);
@@ -173,6 +176,16 @@ void EditHolder::setupEdit()
 
     edit->playInStopEnabled = true;
 
+    auto physicalTracks = te::getAudioTracks(*edit);
+    int nextOrder = 0;
+    for (auto* track : physicalTracks)
+        if (track->state.hasProperty(emberTrackOrderProperty))
+            nextOrder = juce::jmax(nextOrder,
+                static_cast<int>(track->state.getProperty(emberTrackOrderProperty)) + 1);
+    for (auto* track : physicalTracks)
+        if (!track->state.hasProperty(emberTrackOrderProperty))
+            track->state.setProperty(emberTrackOrderProperty, nextOrder++, nullptr);
+
     emberEngine.initialiseAudioDevices();
 
     edit->getTransport().ensureContextAllocated();
@@ -183,7 +196,7 @@ void EditHolder::setupEdit()
     {
         if (instance->getInputDevice().getDeviceType() == te::InputDevice::waveDevice)
         {
-            auto audioTracks = te::getAudioTracks(*edit);
+            auto audioTracks = getAudioTracks();
             if (trackNum < audioTracks.size())
             {
                 if (auto* t = audioTracks[trackNum])
@@ -338,7 +351,7 @@ void EditHolder::armTrackForRecording(int trackIndex, bool arm)
     if (edit == nullptr)
         return;
 
-    auto audioTracks = te::getAudioTracks(*edit);
+    auto audioTracks = getAudioTracks();
     if (trackIndex >= 0 && trackIndex < audioTracks.size())
     {
         if (auto* track = audioTracks[trackIndex])
@@ -365,7 +378,7 @@ bool EditHolder::isTrackArmed(int trackIndex) const
     if (edit == nullptr)
         return false;
 
-    auto audioTracks = te::getAudioTracks(*edit);
+    auto audioTracks = getAudioTracks();
     if (trackIndex >= 0 && trackIndex < audioTracks.size())
     {
         if (auto* track = audioTracks[trackIndex])
@@ -394,11 +407,38 @@ void EditHolder::removeListener(Listener* listener)
 
 te::AudioTrack* EditHolder::getTrackAt(int trackIndex) const
 {
+    auto tracks = getAudioTracks();
+    return juce::isPositiveAndBelow(trackIndex, tracks.size()) ? tracks[trackIndex] : nullptr;
+}
+
+juce::Array<te::AudioTrack*> EditHolder::getAudioTracks() const
+{
     if (edit == nullptr)
-        return nullptr;
+        return {};
 
     auto tracks = te::getAudioTracks(*edit);
-    return juce::isPositiveAndBelow(trackIndex, tracks.size()) ? tracks[trackIndex] : nullptr;
+    std::stable_sort(tracks.begin(), tracks.end(), [](const auto* left, const auto* right)
+    {
+        const int leftOrder = left->state.hasProperty(emberTrackOrderProperty)
+            ? static_cast<int>(left->state.getProperty(emberTrackOrderProperty))
+            : std::numeric_limits<int>::max();
+        const int rightOrder = right->state.hasProperty(emberTrackOrderProperty)
+            ? static_cast<int>(right->state.getProperty(emberTrackOrderProperty))
+            : std::numeric_limits<int>::max();
+        return leftOrder < rightOrder;
+    });
+    return tracks;
+}
+
+int EditHolder::getNextTrackOrder() const
+{
+    int nextOrder = 0;
+    if (edit != nullptr)
+        for (auto* track : te::getAudioTracks(*edit))
+            if (track->state.hasProperty(emberTrackOrderProperty))
+                nextOrder = juce::jmax(nextOrder,
+                    static_cast<int>(track->state.getProperty(emberTrackOrderProperty)) + 1);
+    return nextOrder;
 }
 
 te::AudioTrack* EditHolder::getSelectedTrack() const
@@ -460,6 +500,7 @@ te::AudioTrack* EditHolder::addTypedTrack(TrackRole role, const juce::String& na
     if (edit == nullptr)
         return nullptr;
 
+    const int trackOrder = getNextTrackOrder();
     beginTransaction("Add " + roleToString(role) + " track");
     auto track = edit->insertNewAudioTrack(te::TrackInsertPoint::getEndOfTracks(*edit), nullptr);
     if (track != nullptr)
@@ -473,11 +514,12 @@ te::AudioTrack* EditHolder::addTypedTrack(TrackRole role, const juce::String& na
         track->state.setProperty(emberColourProperty,
                                  static_cast<juce::int64>(fallbackTrackColour(track->getName()).getARGB()),
                                  &edit->getUndoManager());
+        track->state.setProperty(emberTrackOrderProperty, trackOrder, &edit->getUndoManager());
 
         if (role == TrackRole::returnTrack)
         {
             int nextBus = 0;
-            for (auto* existing : te::getAudioTracks(*edit))
+            for (auto* existing : getAudioTracks())
                 for (auto* plugin : existing->pluginList)
                     if (auto* aux = dynamic_cast<te::AuxReturnPlugin*>(plugin))
                         nextBus = juce::jmax(nextBus, aux->busNumber.get() + 1);
@@ -526,13 +568,37 @@ bool EditHolder::renameTrack(te::EditItemID trackID, const juce::String& name)
     return false;
 }
 
+bool EditHolder::reorderTrack(te::EditItemID trackID, int targetIndex)
+{
+    if (edit == nullptr || trackID.isInvalid())
+        return false;
+
+    auto tracks = getAudioTracks();
+    int sourceIndex = -1;
+    for (int index = 0; index < tracks.size(); ++index)
+        if (tracks[index]->itemID == trackID)
+            sourceIndex = index;
+
+    if (!juce::isPositiveAndBelow(sourceIndex, tracks.size())
+        || !juce::isPositiveAndBelow(targetIndex, tracks.size())
+        || sourceIndex == targetIndex)
+        return false;
+
+    tracks.move(sourceIndex, targetIndex);
+    beginTransaction("Reorder track");
+    for (int index = 0; index < tracks.size(); ++index)
+        tracks[index]->state.setProperty(emberTrackOrderProperty, index, &edit->getUndoManager());
+    notifyEditChanged();
+    return true;
+}
+
 std::vector<TrackUiState> EditHolder::getTrackUiStates() const
 {
     std::vector<TrackUiState> result;
     if (edit == nullptr)
         return result;
 
-    auto tracks = te::getAudioTracks(*edit);
+    auto tracks = getAudioTracks();
     result.reserve(static_cast<size_t>(tracks.size()));
     for (int index = 0; index < tracks.size(); ++index)
     {
@@ -1225,7 +1291,7 @@ bool EditHolder::createReverbSendForSelectedTrack()
     if (edit == nullptr || getSelectedTrack() == nullptr)
         return false;
     beginTransaction("Create reverb send");
-    auto tracks = te::getAudioTracks(*edit);
+    auto tracks = getAudioTracks();
     te::AudioTrack* returnTrack = nullptr;
     for (auto* track : tracks)
         if (track->getName() == "Reverb return")
@@ -1233,9 +1299,11 @@ bool EditHolder::createReverbSendForSelectedTrack()
 
     if (returnTrack == nullptr)
     {
+        const int trackOrder = getNextTrackOrder();
         auto newTrack = edit->insertNewAudioTrack(te::TrackInsertPoint::getEndOfTracks(*edit), nullptr);
         returnTrack = newTrack.get();
         returnTrack->setName("Reverb return");
+        returnTrack->state.setProperty(emberTrackOrderProperty, trackOrder, &edit->getUndoManager());
         returnTrack->pluginList.insertPlugin(edit->getPluginCache().createNewPlugin(te::AuxReturnPlugin::xmlTypeName, {}), 0, nullptr);
         returnTrack->pluginList.insertPlugin(edit->getPluginCache().createNewPlugin(te::ReverbPlugin::xmlTypeName, {}), 1, nullptr);
     }
@@ -1414,7 +1482,7 @@ bool EditHolder::toggleSelectedTrackSolo()
 bool EditHolder::toggleSelectedTrackArm()
 {
     if (edit == nullptr || getSelectedTrack() == nullptr) return false;
-    auto tracks = te::getAudioTracks(*edit);
+    auto tracks = getAudioTracks();
     const int index = tracks.indexOf(getSelectedTrack());
     if (index < 0) return false;
     armTrackForRecording(index, !isTrackArmed(index));
@@ -1632,7 +1700,7 @@ bool EditHolder::startRender(const RenderRequest& request)
 
     if (request.source == RenderSource::allTrackStems)
     {
-        for (auto* track : te::getAudioTracks(*edit))
+        for (auto* track : getAudioTracks())
         {
             const int index = allTracks.indexOf(track);
             if (index < 0)
@@ -1848,7 +1916,7 @@ void EditHolder::synchroniseVolumeParameters()
 {
     if (edit == nullptr)
         return;
-    for (auto* track : te::getAudioTracks(*edit))
+    for (auto* track : getAudioTracks())
         if (auto* volume = track->getVolumePlugin())
         {
             const auto value = volume->volume.get();
@@ -1868,7 +1936,7 @@ void EditHolder::rebuildMeterConnections()
     }
 
     std::set<uint64_t> liveIDs;
-    for (auto* track : te::getAudioTracks(*edit))
+    for (auto* track : getAudioTracks())
     {
         if (track == nullptr)
             continue;
