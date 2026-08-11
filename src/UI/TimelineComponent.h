@@ -35,15 +35,44 @@ public:
     void setVerticalZoom(double pixelsPerTrack);
     double getVerticalZoom() const { return pixelsPerTrack; }
 
+    void setTrackHeaderWidth(int width);
+    int getTrackHeaderWidth() const { return trackHeaderWidth; }
+
+    std::function<void(int)> onTrackHeaderWidthChanged;
+
 private:
+    class TrackHeaderResizeBar : public juce::Component
+    {
+    public:
+        explicit TrackHeaderResizeBar(TimelineComponent&);
+
+        void paint(juce::Graphics&) override;
+        void mouseEnter(const juce::MouseEvent&) override;
+        void mouseExit(const juce::MouseEvent&) override;
+        void mouseDown(const juce::MouseEvent&) override;
+        void mouseDrag(const juce::MouseEvent&) override;
+        void mouseUp(const juce::MouseEvent&) override;
+
+    private:
+        TimelineComponent& owner;
+        int dragStartScreenX = 0;
+        int dragStartWidth = 0;
+        bool resizeActive = false;
+    };
+
+    static constexpr int minTrackHeaderWidth = 160;
+    static constexpr int maxTrackHeaderWidth = 320;
+    static constexpr int trackHeaderResizeBarWidth = 6;
+
     EditHolder& editHolder;
+    TrackHeaderResizeBar trackHeaderResizeBar;
 
     double pixelsPerSecond = 100.0;
     double pixelsPerTrack = 60.0;
     int trackHeaderWidth = 176;
     int rulerHeight = 30;
     enum class Tool { select, range, draw, split, mute };
-    enum class DragMode { none, move, trimStart, trimEnd, fadeIn, fadeOut, range };
+    enum class DragMode { none, move, trimStart, trimEnd, fadeIn, fadeOut, range, rulerSeek };
     struct TrackDragState
     {
         te::EditItemID trackID;
@@ -73,6 +102,7 @@ private:
     juce::Rectangle<int> getTrackHeaderBounds(int trackIndex) const;
     juce::Rectangle<int> getTrackNameBounds(int trackIndex) const;
     juce::Rectangle<int> getTrackControlsBounds(int trackIndex) const;
+    juce::Rectangle<int> getToolButtonBounds(int toolIndex) const;
     int getTrackInsertionSlot(int y, int trackCount) const;
     void updateTrackDrag(int pointerY);
     void clearTrackDrag();

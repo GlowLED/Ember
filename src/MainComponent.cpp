@@ -87,6 +87,7 @@ MainComponent::MainComponent(juce::DocumentWindow* ownerWindow)
     options.folderName = "Ember";
     settings = std::make_unique<juce::PropertiesFile>(options);
     loadWorkspaceLayout();
+    timelineComponent.onTrackHeaderWidthChanged = [this](int) { saveWorkspaceLayout(); };
 
     setLookAndFeel(&emberLookAndFeel);
     addAndMakeVisible(titleBar);
@@ -295,6 +296,8 @@ void MainComponent::loadWorkspaceLayout()
     savedLeftWidth = juce::jmax(minSideWidth, leftWidth);
     savedRightWidth = juce::jmax(minSideWidth, rightWidth);
     savedLowerHeight = juce::jmax(minLowerHeight, lowerHeight);
+    timelineComponent.setTrackHeaderWidth(
+        settings->getIntValue("workspaceTrackHeaderWidth", timelineComponent.getTrackHeaderWidth()));
 }
 
 void MainComponent::saveWorkspaceLayout()
@@ -309,6 +312,7 @@ void MainComponent::saveWorkspaceLayout()
     settings->setValue("workspaceRightVisible", rightVisible);
     settings->setValue("workspaceLowerVisible", lowerVisible);
     settings->setValue("workspaceLowerMaximised", lowerMaximised);
+    settings->setValue("workspaceTrackHeaderWidth", timelineComponent.getTrackHeaderWidth());
     settings->setValue("workspaceLowerTab", lowerZone.getActiveTab() == LowerZoneComponent::Tab::mixer ? "mixer" : "editor");
     settings->saveIfNeeded();
 }

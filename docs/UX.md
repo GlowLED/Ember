@@ -18,6 +18,7 @@ Ember uses one docked production window with an Inspector on the left, Project t
 - The supported minimum window is 900×600. The transport bar progressively hides low-priority controls at narrow widths while preserving transport, BPM, position, Editor, and Mixer access.
 - `workspaceLayoutVersion=2` persists widths, visibility, lower-zone tab, and maximised state. Version 1 Browser/Inspector/detail values are migrated.
 - Double-click a splitter to collapse its adjacent zone. The lower zone can be closed or maximised from its header.
+- The Project track-header column can be resized from 160 to 320 px by dragging its right edge; its width is persisted with the workspace layout.
 
 ## Input model
 
@@ -36,7 +37,7 @@ Default shortcuts:
 | Project / Editor / Browser / MixConsole | F5 / F7 / F8 / F9 or F3 |
 | Maximise current zone | Ctrl/Cmd+Space |
 
-The Project timeline provides Select, Range, Draw, Split, and Mute tools. Ctrl/Cmd+wheel zooms around the pointer; Alt+wheel changes track height; Shift+wheel pans horizontally; plain wheel scrolls tracks. Audio clip edges trim, Alt-dragged edges adjust fades, and the overview indicates the visible time window.
+The Project timeline provides Select, Range, Draw, Split, and Mute tools. The track-header divider owns a dedicated 6 px hit area: left-drag resizes the header, while clicking or dragging the ruler to its right positions the playhead. The gesture is fixed by its mouse-down location and does not switch if the pointer crosses the divider. Ctrl/Cmd+wheel zooms around the pointer; Alt+wheel changes track height; Shift+wheel pans horizontally; plain wheel scrolls tracks. Audio clip edges trim, Alt-dragged edges adjust fades, and the overview indicates the visible time window.
 
 ## Semantic state
 

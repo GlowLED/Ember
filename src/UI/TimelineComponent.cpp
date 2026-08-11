@@ -9,11 +9,63 @@ constexpr int trackDragEdgeZone = 32;
 constexpr double maxTrackDragScrollPerTick = 12.0;
 }
 
+TimelineComponent::TrackHeaderResizeBar::TrackHeaderResizeBar(TimelineComponent& timeline)
+    : owner(timeline)
+{
+    setMouseCursor(juce::MouseCursor::LeftRightResizeCursor);
+    setWantsKeyboardFocus(false);
+}
+
+void TimelineComponent::TrackHeaderResizeBar::paint(juce::Graphics& g)
+{
+    g.setColour(isMouseOverOrDragging() ? EmberColours::ember : EmberColours::border);
+    g.fillRect((getWidth() - 1) / 2, 0, 1, getHeight());
+}
+
+void TimelineComponent::TrackHeaderResizeBar::mouseEnter(const juce::MouseEvent&)
+{
+    repaint();
+}
+
+void TimelineComponent::TrackHeaderResizeBar::mouseExit(const juce::MouseEvent&)
+{
+    repaint();
+}
+
+void TimelineComponent::TrackHeaderResizeBar::mouseDown(const juce::MouseEvent& event)
+{
+    resizeActive = event.mods.isLeftButtonDown();
+    if (!resizeActive)
+        return;
+
+    dragStartScreenX = event.getScreenX();
+    dragStartWidth = owner.getTrackHeaderWidth();
+    repaint();
+}
+
+void TimelineComponent::TrackHeaderResizeBar::mouseDrag(const juce::MouseEvent& event)
+{
+    if (resizeActive && event.mods.isLeftButtonDown())
+        owner.setTrackHeaderWidth(dragStartWidth + event.getScreenX() - dragStartScreenX);
+}
+
+void TimelineComponent::TrackHeaderResizeBar::mouseUp(const juce::MouseEvent&)
+{
+    const bool resizeFinished = resizeActive;
+    resizeActive = false;
+    repaint();
+    if (resizeFinished
+        && owner.getTrackHeaderWidth() != dragStartWidth
+        && owner.onTrackHeaderWidthChanged)
+        owner.onTrackHeaderWidthChanged(owner.getTrackHeaderWidth());
+}
+
 TimelineComponent::TimelineComponent(EditHolder& eh)
-    : editHolder(eh)
+    : editHolder(eh), trackHeaderResizeBar(*this)
 {
     setTitle("Project timeline");
     setWantsKeyboardFocus(true);
+    addAndMakeVisible(trackHeaderResizeBar);
     audioFormatManager.registerBasicFormats();
     editHolder.addListener(this);
     startTimerHz(30);
@@ -50,6 +102,10 @@ void TimelineComponent::paint(juce::Graphics& g)
 
 void TimelineComponent::resized()
 {
+    trackHeaderResizeBar.setBounds(trackHeaderWidth - trackHeaderResizeBarWidth / 2,
+                                   0,
+                                   trackHeaderResizeBarWidth,
+                                   getHeight());
 }
 
 void TimelineComponent::mouseDown(const juce::MouseEvent& event)
@@ -61,17 +117,24 @@ void TimelineComponent::mouseDown(const juce::MouseEvent& event)
     clearTrackDrag();
     grabKeyboardFocus();
 
-    if (event.y < rulerHeight && event.mods.isLeftButtonDown())
+    if (event.y < rulerHeight)
     {
+        if (!event.mods.isLeftButtonDown())
+            return;
+
         if (event.x < trackHeaderWidth)
         {
             selectToolAt(event.x);
             return;
         }
-        auto time = getTimeFromX(event.x - trackHeaderWidth);
-        editHolder.setPosition(time);
+
+        dragMode = DragMode::rulerSeek;
+        editHolder.setPosition(getTimeFromX(event.x - trackHeaderWidth));
         return;
     }
+
+    if (!event.mods.isLeftButtonDown())
+        return;
 
     if (event.x < trackHeaderWidth)
     {
@@ -183,6 +246,11 @@ void TimelineComponent::mouseDrag(const juce::MouseEvent& event)
     if (event.mods.isLeftButtonDown() && dragMode != DragMode::none)
     {
         const auto current = getTimeFromX(event.x - trackHeaderWidth);
+        if (dragMode == DragMode::rulerSeek)
+        {
+            editHolder.setPosition(current);
+            return;
+        }
         if (dragMode == DragMode::range)
         {
             const auto start = juce::jmin(rangeAnchor, current);
@@ -379,6 +447,17 @@ void TimelineComponent::setVerticalZoom(double ppTrack)
     repaint();
 }
 
+void TimelineComponent::setTrackHeaderWidth(int width)
+{
+    const int clampedWidth = juce::jlimit(minTrackHeaderWidth, maxTrackHeaderWidth, width);
+    if (trackHeaderWidth == clampedWidth)
+        return;
+
+    trackHeaderWidth = clampedWidth;
+    resized();
+    repaint();
+}
+
 tracktion::TimePosition TimelineComponent::getTimeFromX(int x) const
 {
     auto seconds = juce::jmax(0.0, horizontalOffsetSeconds + static_cast<double>(x) / pixelsPerSecond);
@@ -445,6 +524,16 @@ juce::Rectangle<int> TimelineComponent::getTrackControlsBounds(int trackIndex) c
     return getTrackHeaderBounds(trackIndex).removeFromBottom(27).removeFromRight(88);
 }
 
+juce::Rectangle<int> TimelineComponent::getToolButtonBounds(int toolIndex) const
+{
+    constexpr int toolCount = 5;
+    constexpr int margin = 4;
+    const int availableWidth = trackHeaderWidth - margin * 2;
+    const int left = margin + toolIndex * availableWidth / toolCount;
+    const int right = margin + (toolIndex + 1) * availableWidth / toolCount;
+    return juce::Rectangle<int>(left, 3, right - left, 24).reduced(1, 0);
+}
+
 int TimelineComponent::getTrackInsertionSlot(int y, int trackCount) const
 {
     const double contentY = y - rulerHeight + verticalOffsetPixels;
@@ -482,7 +571,7 @@ void TimelineComponent::drawTimeRuler(juce::Graphics& g, juce::Rectangle<int> bo
     g.setFont(juce::Font(juce::FontOptions("IBM Plex Mono", 9.0f, juce::Font::bold)));
     for (int index = 0; index < static_cast<int>(tools.size()); ++index)
     {
-        auto toolBounds = juce::Rectangle<int>(4 + index * 34, 3, 32, 24);
+        const auto toolBounds = getToolButtonBounds(index);
         g.setColour(index == static_cast<int>(activeTool) ? EmberColours::ember : EmberColours::smoke);
         g.fillRoundedRectangle(toolBounds.toFloat(), 2.0f);
         g.setColour(index == static_cast<int>(activeTool) ? EmberColours::soot : EmberColours::bone);
@@ -744,10 +833,14 @@ void TimelineComponent::drawOverview(juce::Graphics& g)
 
 void TimelineComponent::selectToolAt(int x)
 {
-    const int index = (x - 4) / 34;
-    if (juce::isPositiveAndBelow(index, 5))
+    for (int index = 0; index < 5; ++index)
     {
-        activeTool = static_cast<Tool>(index);
-        repaint(0, 0, trackHeaderWidth, rulerHeight);
+        const auto bounds = getToolButtonBounds(index);
+        if (x >= bounds.getX() && x < bounds.getRight())
+        {
+            activeTool = static_cast<Tool>(index);
+            repaint(0, 0, trackHeaderWidth, rulerHeight);
+            return;
+        }
     }
 }
