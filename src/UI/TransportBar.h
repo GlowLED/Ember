@@ -32,8 +32,9 @@ private:
     juce::TextButton editorButton { "Editor" };
     juce::TextButton browserButton { "Browser" };
     juce::TextButton mixerButton { "Mixer" };
+    juce::TextButton snapButton;
+    juce::TextButton snapMenuButton { "Grid · Auto" };
     juce::ComboBox timeFormat;
-    juce::ComboBox snapGrid;
 
     juce::Label positionLabel;
     juce::Label tempoLabel { {}, "BPM" };
@@ -41,7 +42,10 @@ private:
 
     void updateButtons();
     void updatePosition();
+    void updateTimelineControls();
+    void showSnapMenu();
     void transportChanged() override;
+    void timelineSettingsChanged() override;
     void invoke(juce::CommandID);
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TransportBar)

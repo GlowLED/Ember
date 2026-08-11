@@ -3,6 +3,47 @@
 
 namespace
 {
+    template<typename Enum>
+    Enum enumFromInt(const juce::var& value, Enum fallback, int maximum)
+    {
+        if (value.isVoid())
+            return fallback;
+        const auto integer = static_cast<int>(value);
+        return juce::isPositiveAndBelow(integer, maximum) ? static_cast<Enum>(integer) : fallback;
+    }
+
+    juce::var encodeViewState(const EmberProjectViewState& state)
+    {
+        auto timeline = std::make_unique<juce::DynamicObject>();
+        timeline->setProperty("snapEnabled", state.timeline.snapEnabled);
+        timeline->setProperty("snapType", static_cast<int>(state.timeline.snapType));
+        timeline->setProperty("timeFormat", static_cast<int>(state.timeline.timeFormat));
+        timeline->setProperty("musicalGrid", static_cast<int>(state.timeline.musicalGrid));
+        timeline->setProperty("timeGrid", static_cast<int>(state.timeline.timeGrid));
+
+        auto view = std::make_unique<juce::DynamicObject>();
+        view->setProperty("timeline", juce::var(timeline.release()));
+        return juce::var(view.release());
+    }
+
+    EmberProjectViewState decodeViewState(const juce::var& value)
+    {
+        EmberProjectViewState state;
+        auto* view = value.getDynamicObject();
+        auto* timeline = view != nullptr ? view->getProperty("timeline").getDynamicObject() : nullptr;
+        if (timeline == nullptr)
+            return state;
+
+        const auto get = [timeline](const char* name) { return timeline->getProperty(name); };
+        if (!get("snapEnabled").isVoid())
+            state.timeline.snapEnabled = static_cast<bool>(get("snapEnabled"));
+        state.timeline.snapType = enumFromInt(get("snapType"), TimelineSnapType::grid, 8);
+        state.timeline.timeFormat = enumFromInt(get("timeFormat"), TimelineTimeFormat::barsBeats, 2);
+        state.timeline.musicalGrid = enumFromInt(get("musicalGrid"), MusicalGrid::adaptToZoom, 7);
+        state.timeline.timeGrid = enumFromInt(get("timeGrid"), TimeGrid::adaptToZoom, 7);
+        return state;
+    }
+
     juce::var encodeValue(const juce::var& value)
     {
         if (!value.isBinaryData())
@@ -110,8 +151,10 @@ std::unique_ptr<te::Edit> EmberEngine::createNewEdit()
     return edit;
 }
 
-std::unique_ptr<te::Edit> EmberEngine::loadEdit(const juce::File& file)
+std::unique_ptr<te::Edit> EmberEngine::loadEdit(const juce::File& file, EmberProjectViewState* viewState)
 {
+    if (viewState != nullptr)
+        *viewState = {};
     if (file.existsAsFile())
     {
         std::unique_ptr<te::Edit> edit;
@@ -121,11 +164,13 @@ std::unique_ptr<te::Edit> EmberEngine::loadEdit(const juce::File& file)
             if (auto* root = parsed.getDynamicObject())
             {
                 const int version = static_cast<int>(root->getProperty("formatVersion"));
-                if (version > 0 && version <= 2)
+                if (version > 0 && version <= 3)
                 {
                     auto state = decodeTree(root->getProperty("edit"));
                     if (state.isValid())
                         edit = te::loadEditFromState(engine, state, te::Edit::forEditing);
+                    if (version >= 3 && viewState != nullptr)
+                        *viewState = decodeViewState(root->getProperty("viewState"));
                 }
             }
         }
@@ -142,17 +187,19 @@ std::unique_ptr<te::Edit> EmberEngine::loadEdit(const juce::File& file)
     return createNewEdit();
 }
 
-bool EmberEngine::saveEdit(te::Edit& edit, const juce::File& file, bool markSaved)
+bool EmberEngine::saveEdit(te::Edit& edit, const juce::File& file,
+                           const EmberProjectViewState& viewState, bool markSaved)
 {
     const auto target = file.withFileExtension("ember");
     edit.flushState();
 
     auto root = std::make_unique<juce::DynamicObject>();
-    root->setProperty("formatVersion", 2);
+    root->setProperty("formatVersion", 3);
     root->setProperty("application", "Ember");
     root->setProperty("applicationVersion", "0.2.0");
     root->setProperty("savedAt", juce::Time::getCurrentTime().toISO8601(true));
     root->setProperty("edit", encodeTree(edit.state));
+    root->setProperty("viewState", encodeViewState(viewState));
     const auto json = juce::JSON::toString(juce::var(root.release()), true);
 
     if (!target.getParentDirectory().createDirectory())

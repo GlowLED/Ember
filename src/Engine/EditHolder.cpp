@@ -109,6 +109,7 @@ EditHolder::~EditHolder()
 void EditHolder::createNewEdit()
 {
     clearMeterConnections();
+    projectViewState = {};
     edit = emberEngine.createNewEdit();
     currentFile = juce::File{};
     selectedTrackID = {};
@@ -117,18 +118,20 @@ void EditHolder::createNewEdit()
 
     notifyEditChanged();
     notifySelectionChanged();
+    notifyTimelineSettingsChanged();
 }
 
 void EditHolder::loadEdit(const juce::File& file)
 {
     clearMeterConnections();
-    edit = emberEngine.loadEdit(file);
+    edit = emberEngine.loadEdit(file, &projectViewState);
     currentFile = file;
     selectedTrackID = {};
     selectedClipID = {};
     setupEdit();
     notifyEditChanged();
     notifySelectionChanged();
+    notifyTimelineSettingsChanged();
 }
 
 bool EditHolder::saveEdit(const juce::File& file)
@@ -143,7 +146,7 @@ bool EditHolder::saveEdit(const juce::File& file)
                 track->state.setProperty(emberColourProperty,
                     static_cast<juce::int64>(fallbackTrackColour(track->getName()).getARGB()), nullptr);
         }
-        const bool saved = emberEngine.saveEdit(*edit, file);
+        const bool saved = emberEngine.saveEdit(*edit, file, projectViewState);
         if (saved)
             currentFile = file.withFileExtension("ember");
         return saved;
@@ -482,6 +485,26 @@ void EditHolder::clearSelection()
     selectedTrackID = {};
     selectedClipID = {};
     notifySelectionChanged();
+}
+
+void EditHolder::setTimelineSettings(const TimelineSettings& settings)
+{
+    if (projectViewState.timeline == settings)
+        return;
+    projectViewState.timeline = settings;
+    notifyTimelineSettingsChanged();
+}
+
+void EditHolder::setTimelineSnapEnabled(bool enabled)
+{
+    auto settings = projectViewState.timeline;
+    settings.snapEnabled = enabled;
+    setTimelineSettings(settings);
+}
+
+void EditHolder::toggleTimelineSnap()
+{
+    setTimelineSnapEnabled(!projectViewState.timeline.snapEnabled);
 }
 
 void EditHolder::beginTransaction(const juce::String& name)
@@ -1033,12 +1056,18 @@ te::MidiClip* EditHolder::createMidiClip(int trackIndex, tracktion::TimeRange ra
     return clip.get();
 }
 
-bool EditHolder::moveSelectedClip(tracktion::TimePosition newStart)
+void EditHolder::beginClipEditGesture(const juce::String& name)
+{
+    beginTransaction(name);
+}
+
+bool EditHolder::moveSelectedClip(tracktion::TimePosition newStart, bool startNewTransaction)
 {
     auto* clip = getSelectedClip();
     if (clip == nullptr)
         return false;
-    beginTransaction("Move clip");
+    if (startNewTransaction)
+        beginTransaction("Move clip");
     auto position = clip->getPosition();
     position.time = position.time.movedToStartAt(newStart);
     clip->setPosition(position);
@@ -1046,16 +1075,92 @@ bool EditHolder::moveSelectedClip(tracktion::TimePosition newStart)
     return true;
 }
 
-bool EditHolder::trimSelectedClip(tracktion::TimePosition newStart, tracktion::TimePosition newEnd)
+bool EditHolder::trimSelectedClip(tracktion::TimePosition newStart, tracktion::TimePosition newEnd,
+                                  bool startNewTransaction)
 {
     auto* clip = getSelectedClip();
     if (clip == nullptr || newEnd <= newStart)
         return false;
-    beginTransaction("Trim clip");
+    if (startNewTransaction)
+        beginTransaction("Trim clip");
     clip->setStart(newStart, true, false);
     clip->setEnd(newEnd, true);
     notifyEditChanged();
     return true;
+}
+
+bool EditHolder::shuffleSelectedClip(tracktion::TimePosition desiredStart, bool startNewTransaction)
+{
+    auto* selected = getSelectedClip();
+    auto* track = selected != nullptr ? dynamic_cast<te::ClipTrack*>(selected->getTrack()) : nullptr;
+    if (selected == nullptr || track == nullptr)
+        return false;
+
+    std::vector<te::Clip*> clips;
+    for (auto* clip : track->getClips())
+        clips.push_back(clip);
+    std::sort(clips.begin(), clips.end(), [](const auto* left, const auto* right)
+    {
+        return left->getPosition().getStart() < right->getPosition().getStart();
+    });
+
+    auto selectedIndex = std::find(clips.begin(), clips.end(), selected);
+    if (selectedIndex == clips.end())
+        return false;
+    if (startNewTransaction)
+        beginTransaction("Shuffle clips");
+
+    constexpr double adjacencyToleranceSeconds = 0.001;
+    bool changed = false;
+    auto index = static_cast<int>(std::distance(clips.begin(), selectedIndex));
+
+    while (index + 1 < static_cast<int>(clips.size()))
+    {
+        auto* next = clips[static_cast<size_t>(index + 1)];
+        const auto selectedPosition = selected->getPosition();
+        const auto nextPosition = next->getPosition();
+        if (std::abs((nextPosition.getStart() - selectedPosition.getEnd()).inSeconds())
+                > adjacencyToleranceSeconds
+            || desiredStart < nextPosition.getStart())
+            break;
+
+        const auto blockStart = selectedPosition.getStart();
+        auto movedNext = nextPosition;
+        movedNext.time = movedNext.time.movedToStartAt(blockStart);
+        auto movedSelected = selectedPosition;
+        movedSelected.time = movedSelected.time.movedToStartAt(blockStart + nextPosition.getLength());
+        next->setPosition(movedNext);
+        selected->setPosition(movedSelected);
+        std::swap(clips[static_cast<size_t>(index)], clips[static_cast<size_t>(index + 1)]);
+        ++index;
+        changed = true;
+    }
+
+    while (index > 0)
+    {
+        auto* previous = clips[static_cast<size_t>(index - 1)];
+        const auto selectedPosition = selected->getPosition();
+        const auto previousPosition = previous->getPosition();
+        if (std::abs((selectedPosition.getStart() - previousPosition.getEnd()).inSeconds())
+                > adjacencyToleranceSeconds
+            || desiredStart > previousPosition.getStart())
+            break;
+
+        const auto blockStart = previousPosition.getStart();
+        auto movedSelected = selectedPosition;
+        movedSelected.time = movedSelected.time.movedToStartAt(blockStart);
+        auto movedPrevious = previousPosition;
+        movedPrevious.time = movedPrevious.time.movedToStartAt(blockStart + selectedPosition.getLength());
+        selected->setPosition(movedSelected);
+        previous->setPosition(movedPrevious);
+        std::swap(clips[static_cast<size_t>(index)], clips[static_cast<size_t>(index - 1)]);
+        --index;
+        changed = true;
+    }
+
+    if (changed)
+        notifyEditChanged();
+    return changed;
 }
 
 bool EditHolder::splitSelectedClip(tracktion::TimePosition at)
@@ -1110,12 +1215,14 @@ bool EditHolder::deleteSelectedClip()
     return true;
 }
 
-bool EditHolder::setSelectedClipFades(tracktion::TimeDuration fadeIn, tracktion::TimeDuration fadeOut)
+bool EditHolder::setSelectedClipFades(tracktion::TimeDuration fadeIn, tracktion::TimeDuration fadeOut,
+                                      bool startNewTransaction)
 {
     auto* clip = dynamic_cast<te::AudioClipBase*>(getSelectedClip());
     if (clip == nullptr)
         return false;
-    beginTransaction("Set clip fades");
+    if (startNewTransaction)
+        beginTransaction("Set clip fades");
     clip->setFadeIn(fadeIn);
     clip->setFadeOut(fadeOut);
     notifyEditChanged();
@@ -1851,7 +1958,7 @@ void EditHolder::timerCallback()
             const auto autosave = currentFile != juce::File{}
                 ? currentFile.getSiblingFile("." + currentFile.getFileNameWithoutExtension() + ".autosave.ember")
                 : juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("Ember_autosave.ember");
-            emberEngine.saveEdit(*edit, autosave, false);
+            emberEngine.saveEdit(*edit, autosave, projectViewState, false);
         }
     }
 }
@@ -1905,6 +2012,11 @@ void EditHolder::notifyTransportChanged()
 void EditHolder::notifySelectionChanged()
 {
     listeners.call([](Listener& listener) { listener.selectionChanged(); });
+}
+
+void EditHolder::notifyTimelineSettingsChanged()
+{
+    listeners.call([](Listener& listener) { listener.timelineSettingsChanged(); });
 }
 
 void EditHolder::notifyRenderChanged()

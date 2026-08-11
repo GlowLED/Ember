@@ -2,6 +2,7 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <tracktion_engine/tracktion_engine.h>
+#include <optional>
 #include "../Engine/EditHolder.h"
 
 class TimelineComponent : public juce::Component,
@@ -73,6 +74,19 @@ private:
     int rulerHeight = 30;
     enum class Tool { select, range, draw, split, mute };
     enum class DragMode { none, move, trimStart, trimEnd, fadeIn, fadeOut, range, rulerSeek };
+    enum class SnapOperation { move, trim, fade, split, draw, range, drop };
+    enum class SnapSource { none, grid, events, cursor };
+    struct SnapResult
+    {
+        tracktion::TimePosition time;
+        SnapSource source = SnapSource::none;
+    };
+    struct GridLine
+    {
+        tracktion::TimePosition time;
+        int level = 0; // 0 subdivision, 1 beat/secondary, 2 bar/major
+        juce::String label;
+    };
     struct TrackDragState
     {
         te::EditItemID trackID;
@@ -91,12 +105,23 @@ private:
     tracktion::TimePosition rangeAnchor;
     tracktion::TimePosition dragAnchorTime;
     tracktion::TimeRange originalClipRange;
+    tracktion::TimeDuration originalFadeIn;
+    tracktion::TimeDuration originalFadeOut;
+    std::optional<tracktion::TimePosition> activeSnapGuide;
     juce::AudioFormatManager audioFormatManager;
     juce::AudioThumbnailCache thumbnailCache { 64 };
     std::map<uint64_t, std::unique_ptr<juce::AudioThumbnail>> thumbnails;
 
     tracktion::TimePosition getTimeFromX(int x) const;
     int getXFromTime(tracktion::TimePosition time) const;
+    double getMusicalGridStepBeats(tracktion::TimePosition reference, bool forDrawing) const;
+    double getTimeGridStepSeconds(bool forDrawing) const;
+    tracktion::TimePosition snapToGrid(tracktion::TimePosition raw,
+                                       std::optional<tracktion::TimePosition> relativeOrigin) const;
+    SnapResult resolveSnap(tracktion::TimePosition raw, SnapOperation operation,
+                           const te::Clip* sourceClip, bool bypass,
+                           std::optional<tracktion::TimePosition> relativeOrigin = std::nullopt);
+    std::vector<GridLine> buildGridLines() const;
     int getTrackFromY(int y) const;
     double getMaxVerticalOffset() const;
     juce::Rectangle<int> getTrackHeaderBounds(int trackIndex) const;
@@ -108,10 +133,12 @@ private:
     void clearTrackDrag();
 
     void drawTimeRuler(juce::Graphics& g, juce::Rectangle<int> bounds);
+    void drawTimelineGrid(juce::Graphics& g, juce::Rectangle<int> bounds);
     void drawTrackHeaders(juce::Graphics& g, juce::Rectangle<int> bounds);
     void drawTrackDragOverlay(juce::Graphics& g);
     void drawClips(juce::Graphics& g, juce::Rectangle<int> bounds);
     void drawPlayhead(juce::Graphics& g, juce::Rectangle<int> bounds);
+    void drawSnapGuide(juce::Graphics& g, juce::Rectangle<int> bounds);
     void drawOverview(juce::Graphics& g);
     void selectToolAt(int x);
     te::Clip* findClipAt(juce::Point<int> point) const;
@@ -121,6 +148,7 @@ private:
     void editChanged() override { repaint(); }
     void transportChanged() override { repaint(); }
     void selectionChanged() override { repaint(); }
+    void timelineSettingsChanged() override { repaint(); }
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TimelineComponent)
 };

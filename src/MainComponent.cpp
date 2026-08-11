@@ -411,7 +411,8 @@ void MainComponent::getAllCommands(juce::Array<juce::CommandID>& commands)
                         EmberCommand::showProject, EmberCommand::showEditor, EmberCommand::showBrowser,
                         EmberCommand::showMixer, EmberCommand::toggleInspector, EmberCommand::toggleLowerZone,
                         EmberCommand::maximiseFocusedZone, EmberCommand::exportAudio,
-                        EmberCommand::audioSettings, EmberCommand::pluginManager });
+                        EmberCommand::audioSettings, EmberCommand::pluginManager,
+                        EmberCommand::toggleSnap });
 }
 
 void MainComponent::getCommandInfo(juce::CommandID command, juce::ApplicationCommandInfo& info)
@@ -429,6 +430,7 @@ void MainComponent::getCommandInfo(juce::CommandID command, juce::ApplicationCom
         case EmberCommand::stop: info.setInfo("Stop", "Stop playback and return to the previous position", "Transport", 0); info.addDefaultKeypress(juce::KeyPress::numberPad0, 0); break;
         case EmberCommand::record: info.setInfo("Record", "Start recording armed tracks", "Transport", 0); info.addDefaultKeypress(juce::KeyPress::numberPadMultiply, 0); break;
         case EmberCommand::toggleLoop: info.setInfo("Loop", "Toggle cycle playback", "Transport", 0); info.addDefaultKeypress('l', commandKey); break;
+        case EmberCommand::toggleSnap: info.setInfo("Snap", "Toggle timeline snapping", "Transport", 0); info.addDefaultKeypress('j', 0); break;
         case EmberCommand::deleteSelection: info.setInfo("Delete", "Delete the selected clip or track", "Edit", 0); info.addDefaultKeypress(juce::KeyPress::deleteKey, 0); break;
         case EmberCommand::splitClip: info.setInfo("Split at Playhead", "Split the selected clip", "Edit", 0); info.addDefaultKeypress('b', commandKey); break;
         case EmberCommand::duplicateClip: info.setInfo("Duplicate", "Duplicate the selected clip", "Edit", 0); info.addDefaultKeypress('d', commandKey); break;
@@ -460,6 +462,7 @@ bool MainComponent::perform(const InvocationInfo& invocation)
         case EmberCommand::stop: editHolder.stop(); return true;
         case EmberCommand::record: editHolder.record(); return true;
         case EmberCommand::toggleLoop: editHolder.toggleLoop(); return true;
+        case EmberCommand::toggleSnap: editHolder.toggleTimelineSnap(); return true;
         case EmberCommand::deleteSelection:
             if (!editHolder.deleteSelectedClip()) editHolder.deleteSelectedTrack();
             return true;

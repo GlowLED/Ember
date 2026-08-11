@@ -33,7 +33,7 @@ namespace EmberCommand
         maximiseFocusedZone,
         exportAudio,
         audioSettings,
-        pluginManager
+        pluginManager,
+        toggleSnap
     };
 }
-

@@ -1,6 +1,55 @@
 #include "TransportBar.h"
 #include "EmberLookAndFeel.h"
 
+namespace
+{
+juce::String snapTypeName(TimelineSnapType type)
+{
+    switch (type)
+    {
+        case TimelineSnapType::grid:             return "Grid";
+        case TimelineSnapType::gridRelative:     return "Grid Relative";
+        case TimelineSnapType::events:           return "Events";
+        case TimelineSnapType::shuffle:          return "Shuffle";
+        case TimelineSnapType::cursor:           return "Cursor";
+        case TimelineSnapType::gridCursor:       return "Grid + Cursor";
+        case TimelineSnapType::eventsCursor:     return "Events + Cursor";
+        case TimelineSnapType::eventsGridCursor: return "Events + Grid + Cursor";
+    }
+    return "Grid";
+}
+
+juce::String musicalGridName(MusicalGrid grid)
+{
+    switch (grid)
+    {
+        case MusicalGrid::adaptToZoom: return "Auto";
+        case MusicalGrid::bar:         return "Bar";
+        case MusicalGrid::beat:        return "Beat";
+        case MusicalGrid::halfNote:    return "1/2";
+        case MusicalGrid::quarterNote: return "1/4";
+        case MusicalGrid::eighthNote:  return "1/8";
+        case MusicalGrid::sixteenthNote:return "1/16";
+    }
+    return "Auto";
+}
+
+juce::String timeGridName(TimeGrid grid)
+{
+    switch (grid)
+    {
+        case TimeGrid::adaptToZoom:       return "Auto";
+        case TimeGrid::oneSecond:         return "1 s";
+        case TimeGrid::fiveHundredMs:     return "500 ms";
+        case TimeGrid::twoHundredFiftyMs: return "250 ms";
+        case TimeGrid::oneHundredMs:      return "100 ms";
+        case TimeGrid::fiftyMs:           return "50 ms";
+        case TimeGrid::tenMs:             return "10 ms";
+    }
+    return "Auto";
+}
+}
+
 TransportBar::TransportBar(EditHolder& eh, juce::ApplicationCommandManager& manager)
     : editHolder(eh), commandManager(manager)
 {
@@ -15,6 +64,7 @@ TransportBar::TransportBar(EditHolder& eh, juce::ApplicationCommandManager& mana
     editorButton.addListener(this);
     browserButton.addListener(this);
     mixerButton.addListener(this);
+    snapButton.addListener(this);
 
     playButton.getProperties().set("emberIcon", "play");
     stopButton.getProperties().set("emberIcon", "stop");
@@ -26,6 +76,8 @@ TransportBar::TransportBar(EditHolder& eh, juce::ApplicationCommandManager& mana
     editorButton.getProperties().set("emberIcon", "lower-zone");
     browserButton.getProperties().set("emberIcon", "right-zone");
     mixerButton.getProperties().set("emberIcon", "mixer");
+    snapButton.getProperties().set("emberIcon", "magnet");
+    snapButton.setClickingTogglesState(false);
 
     addAndMakeVisible(playButton);
     addAndMakeVisible(stopButton);
@@ -38,8 +90,9 @@ TransportBar::TransportBar(EditHolder& eh, juce::ApplicationCommandManager& mana
     addAndMakeVisible(editorButton);
     addAndMakeVisible(browserButton);
     addAndMakeVisible(mixerButton);
+    addAndMakeVisible(snapButton);
+    addAndMakeVisible(snapMenuButton);
     addAndMakeVisible(timeFormat);
-    addAndMakeVisible(snapGrid);
     addAndMakeVisible(positionLabel);
     addAndMakeVisible(tempoLabel);
     addAndMakeVisible(tempoSlider);
@@ -55,12 +108,19 @@ TransportBar::TransportBar(EditHolder& eh, juce::ApplicationCommandManager& mana
     timeFormat.addItem("Minutes + Seconds", 2);
     timeFormat.setSelectedId(1, juce::dontSendNotification);
     timeFormat.setTooltip("Timeline time display format");
-    snapGrid.addItem("Snap 1/4", 1);
-    snapGrid.addItem("Snap 1/8", 2);
-    snapGrid.addItem("Snap 1/16", 3);
-    snapGrid.addItem("Snap Off", 4);
-    snapGrid.setSelectedId(2, juce::dontSendNotification);
-    snapGrid.setTooltip("Timeline and editor snap grid");
+    timeFormat.onChange = [this]
+    {
+        auto settings = editHolder.getTimelineSettings();
+        settings.timeFormat = timeFormat.getSelectedId() == 2
+            ? TimelineTimeFormat::minutesSeconds : TimelineTimeFormat::barsBeats;
+        editHolder.setTimelineSettings(settings);
+    };
+
+    snapButton.setTooltip("Timeline snap on or off (J)");
+    snapButton.setTitle("Timeline snap");
+    snapMenuButton.setTooltip("Choose timeline snap type and grid resolution");
+    snapMenuButton.setTitle("Snap settings");
+    snapMenuButton.onClick = [this] { showSnapMenu(); };
 
     playButton.setTooltip("Play / pause (Space)");
     stopButton.setTooltip("Stop (Num 0)");
@@ -78,6 +138,7 @@ TransportBar::TransportBar(EditHolder& eh, juce::ApplicationCommandManager& mana
     tempoSlider.onValueChange = [this] { editHolder.setTempo(tempoSlider.getValue()); };
 
     updateButtons();
+    updateTimelineControls();
     updatePosition();
 }
 
@@ -95,11 +156,18 @@ TransportBar::~TransportBar()
     editorButton.removeListener(this);
     browserButton.removeListener(this);
     mixerButton.removeListener(this);
+    snapButton.removeListener(this);
 }
 
 void TransportBar::transportChanged()
 {
     updateButtons();
+    updatePosition();
+}
+
+void TransportBar::timelineSettingsChanged()
+{
+    updateTimelineControls();
     updatePosition();
 }
 
@@ -116,7 +184,6 @@ void TransportBar::resized()
     const bool medium = getWidth() < 1260;
     undoButton.setVisible(!medium);
     redoButton.setVisible(!medium);
-    snapGrid.setVisible(!compact);
     timeFormat.setVisible(!compact);
     inspectorButton.setVisible(!compact);
     browserButton.setVisible(!compact);
@@ -146,11 +213,11 @@ void TransportBar::resized()
     tempoSlider.setBounds(area.removeFromLeft(120).removeFromTop(buttonHeight));
     area.removeFromLeft(spacing);
     metronomeButton.setBounds(area.removeFromLeft(58).removeFromTop(buttonHeight));
-    if (!compact)
-    {
-        area.removeFromLeft(spacing);
-        snapGrid.setBounds(area.removeFromLeft(92).removeFromTop(buttonHeight));
-    }
+    area.removeFromLeft(spacing);
+    snapButton.setBounds(area.removeFromLeft(32).removeFromTop(buttonHeight));
+    area.removeFromLeft(spacing);
+    snapMenuButton.setButtonText(compact ? "Snap" : snapMenuButton.getProperties()["fullText"].toString());
+    snapMenuButton.setBounds(area.removeFromLeft(compact ? 54 : 118).removeFromTop(buttonHeight));
 
     auto zones = area.removeFromRight(compact ? 144 : 292);
     if (!compact)
@@ -188,6 +255,8 @@ void TransportBar::buttonClicked(juce::Button* button)
         invoke(EmberCommand::showBrowser);
     else if (button == &mixerButton)
         invoke(EmberCommand::showMixer);
+    else if (button == &snapButton)
+        editHolder.toggleTimelineSnap();
 }
 
 void TransportBar::invoke(juce::CommandID command)
@@ -209,16 +278,78 @@ void TransportBar::updateButtons()
         recordButton.setColour(juce::TextButton::buttonColourId, juce::Colours::transparentBlack);
 }
 
+void TransportBar::updateTimelineControls()
+{
+    const auto& settings = editHolder.getTimelineSettings();
+    snapButton.setToggleState(settings.snapEnabled, juce::dontSendNotification);
+    timeFormat.setSelectedId(settings.timeFormat == TimelineTimeFormat::barsBeats ? 1 : 2,
+                             juce::dontSendNotification);
+    const auto grid = settings.timeFormat == TimelineTimeFormat::barsBeats
+        ? musicalGridName(settings.musicalGrid) : timeGridName(settings.timeGrid);
+    const auto summary = snapTypeName(settings.snapType) + " · " + grid;
+    snapMenuButton.getProperties().set("fullText", summary);
+    snapMenuButton.setButtonText(getWidth() < 1080 ? "Snap" : summary);
+    repaint();
+}
+
+void TransportBar::showSnapMenu()
+{
+    const auto settings = editHolder.getTimelineSettings();
+    juce::PopupMenu menu;
+    menu.addSectionHeader("Snap type");
+    for (int index = 0; index < 8; ++index)
+    {
+        const auto type = static_cast<TimelineSnapType>(index);
+        menu.addItem(100 + index, snapTypeName(type), true, settings.snapType == type);
+    }
+    menu.addSeparator();
+    menu.addSectionHeader(settings.timeFormat == TimelineTimeFormat::barsBeats
+                              ? "Musical grid" : "Time grid");
+    for (int index = 0; index < 7; ++index)
+    {
+        const auto selected = settings.timeFormat == TimelineTimeFormat::barsBeats
+            ? static_cast<int>(settings.musicalGrid) == index
+            : static_cast<int>(settings.timeGrid) == index;
+        const auto label = settings.timeFormat == TimelineTimeFormat::barsBeats
+            ? musicalGridName(static_cast<MusicalGrid>(index))
+            : timeGridName(static_cast<TimeGrid>(index));
+        menu.addItem(200 + index, label, true, selected);
+    }
+
+    juce::Component::SafePointer<TransportBar> safeThis(this);
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&snapMenuButton),
+        [safeThis](int result)
+        {
+            if (safeThis == nullptr || result == 0)
+                return;
+            auto next = safeThis->editHolder.getTimelineSettings();
+            if (result >= 100 && result < 108)
+                next.snapType = static_cast<TimelineSnapType>(result - 100);
+            else if (result >= 200 && result < 207)
+            {
+                if (next.timeFormat == TimelineTimeFormat::barsBeats)
+                    next.musicalGrid = static_cast<MusicalGrid>(result - 200);
+                else
+                    next.timeGrid = static_cast<TimeGrid>(result - 200);
+            }
+            safeThis->editHolder.setTimelineSettings(next);
+        });
+}
+
 void TransportBar::updatePosition()
 {
     auto pos = editHolder.getPosition();
     auto seconds = pos.inSeconds();
     if (timeFormat.getSelectedId() == 1)
     {
-        const auto totalBeats = seconds * editHolder.getTempo() / 60.0;
-        const int bar = static_cast<int>(totalBeats / 4.0) + 1;
-        const int beat = static_cast<int>(std::fmod(totalBeats, 4.0)) + 1;
-        const int ticks = static_cast<int>(std::fmod(totalBeats, 1.0) * 960.0);
+        auto* edit = editHolder.getEdit();
+        if (edit == nullptr)
+            return;
+        const auto barsBeats = edit->tempoSequence.toBarsAndBeats(pos);
+        const int bar = barsBeats.bars + 1;
+        const int beat = barsBeats.getWholeBeats() + 1;
+        const int ticks = juce::jlimit(0, te::Edit::ticksPerQuarterNote - 1,
+            juce::roundToInt(barsBeats.getFractionalBeats().inBeats() * te::Edit::ticksPerQuarterNote));
         positionLabel.setText(juce::String(bar) + "." + juce::String(beat) + "." + juce::String(ticks).paddedLeft('0', 3),
                               juce::dontSendNotification);
         return;

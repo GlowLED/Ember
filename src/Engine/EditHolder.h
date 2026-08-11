@@ -111,6 +111,7 @@ public:
         virtual void transportChanged() {}
         virtual void selectionChanged() {}
         virtual void renderChanged() {}
+        virtual void timelineSettingsChanged() {}
     };
 
     EditHolder(EmberEngine& engine);
@@ -154,6 +155,11 @@ public:
 
     void addListener(Listener* listener);
     void removeListener(Listener* listener);
+
+    const TimelineSettings& getTimelineSettings() const { return projectViewState.timeline; }
+    void setTimelineSettings(const TimelineSettings&);
+    void setTimelineSnapEnabled(bool);
+    void toggleTimelineSnap();
 
     te::EditItemID getSelectedTrackID() const { return selectedTrackID; }
     te::EditItemID getSelectedClipID() const { return selectedClipID; }
@@ -201,12 +207,16 @@ public:
     bool exportSelectedMidiFile(const juce::File& file);
     te::MidiClip* createMidiClip(int trackIndex, tracktion::TimeRange range,
                                  const juce::String& name = "MIDI clip");
-    bool moveSelectedClip(tracktion::TimePosition newStart);
-    bool trimSelectedClip(tracktion::TimePosition newStart, tracktion::TimePosition newEnd);
+    void beginClipEditGesture(const juce::String& name);
+    bool moveSelectedClip(tracktion::TimePosition newStart, bool startNewTransaction = true);
+    bool trimSelectedClip(tracktion::TimePosition newStart, tracktion::TimePosition newEnd,
+                          bool startNewTransaction = true);
+    bool shuffleSelectedClip(tracktion::TimePosition desiredStart, bool startNewTransaction = true);
     bool splitSelectedClip(tracktion::TimePosition at);
     bool duplicateSelectedClip();
     bool deleteSelectedClip();
-    bool setSelectedClipFades(tracktion::TimeDuration fadeIn, tracktion::TimeDuration fadeOut);
+    bool setSelectedClipFades(tracktion::TimeDuration fadeIn, tracktion::TimeDuration fadeOut,
+                              bool startNewTransaction = true);
     bool crossfadeSelectedClip();
     bool setSelectedClipGain(float gainDb);
     bool setSelectedClipMuted(bool muted);
@@ -254,6 +264,7 @@ private:
     te::EditItemID selectedTrackID;
     te::EditItemID selectedClipID;
     juce::File currentFile;
+    EmberProjectViewState projectViewState;
     int autosaveTicks = 0;
     struct MidiLearnTarget { te::EditItemID pluginID; juce::String parameterID; };
     std::map<int, MidiLearnTarget> midiLearnMappings;
@@ -279,6 +290,7 @@ private:
     void notifyEditChanged();
     void notifyTransportChanged();
     void notifySelectionChanged();
+    void notifyTimelineSettingsChanged();
     te::AudioTrack* getTrackAt(int trackIndex) const;
     int getNextTrackOrder() const;
     void beginTransaction(const juce::String& name);

@@ -30,6 +30,7 @@ juce_add_binary_data(EmberAssets
         ../assets/icons/search.svg
         ../assets/icons/audio-waveform.svg
         ../assets/icons/sliders-horizontal.svg
+        ../assets/icons/magnet.svg
 )
 
 target_sources(${TARGET_NAME}

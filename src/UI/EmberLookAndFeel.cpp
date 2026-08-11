@@ -26,6 +26,7 @@ EmberLookAndFeel::EmberLookAndFeel()
     addIcon("search", EmberAssets::search_svg, EmberAssets::search_svgSize);
     addIcon("waveform", EmberAssets::audiowaveform_svg, EmberAssets::audiowaveform_svgSize);
     addIcon("mixer", EmberAssets::slidershorizontal_svg, EmberAssets::slidershorizontal_svgSize);
+    addIcon("magnet", EmberAssets::magnet_svg, EmberAssets::magnet_svgSize);
 
     setColour(juce::ResizableWindow::backgroundColourId, EmberColours::soot);
     setColour(juce::TextButton::buttonColourId, EmberColours::smoke);
