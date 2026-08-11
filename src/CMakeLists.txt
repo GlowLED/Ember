@@ -60,6 +60,8 @@ target_sources(${TARGET_NAME}
         UI/PianoRollComponent.cpp
         UI/AudioEditorComponent.h
         UI/AudioEditorComponent.cpp
+        UI/AudioPartEditorComponent.h
+        UI/AudioPartEditorComponent.cpp
         UI/LowerZoneComponent.h
         UI/LowerZoneComponent.cpp
         UI/MixerComponent.h

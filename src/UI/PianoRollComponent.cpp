@@ -16,6 +16,7 @@ PianoRollComponent::~PianoRollComponent()
 void PianoRollComponent::paint(juce::Graphics& g)
 {
     g.fillAll(EmberColours::graphite);
+    drawToolbar(g);
     auto* clip = dynamic_cast<te::MidiClip*>(editHolder.getSelectedClip());
     if (clip == nullptr)
     {
@@ -28,11 +29,12 @@ void PianoRollComponent::paint(juce::Graphics& g)
     }
 
     const int noteAreaHeight = juce::jmax(0, getHeight() - controllerLaneHeight);
-    const int displayedNotes = juce::jmin(visibleNotes, static_cast<int>(noteAreaHeight / pixelsPerNote));
+    const int displayedNotes = juce::jmin(visibleNotes,
+        static_cast<int>((noteAreaHeight - toolbarHeight) / pixelsPerNote));
     for (int row = 0; row < displayedNotes; ++row)
     {
         const int pitch = topPitch - row;
-        const int y = static_cast<int>(row * pixelsPerNote);
+        const int y = toolbarHeight + static_cast<int>(row * pixelsPerNote);
         const bool black = pitch % 12 == 1 || pitch % 12 == 3 || pitch % 12 == 6 || pitch % 12 == 8 || pitch % 12 == 10;
         g.setColour(black ? EmberColours::graphite.darker(0.18f) : EmberColours::graphite);
         g.fillRect(keyboardWidth, y, getWidth() - keyboardWidth, static_cast<int>(pixelsPerNote));
@@ -52,7 +54,8 @@ void PianoRollComponent::paint(juce::Graphics& g)
     {
         g.setColour(beat % 4 == 0 ? EmberColours::smoke.brighter(0.25f) : EmberColours::smoke);
         const float x = static_cast<float>(keyboardWidth + beat * pixelsPerBeat);
-        g.drawVerticalLine(static_cast<int>(x), 0.0f, static_cast<float>(noteAreaHeight));
+        g.drawVerticalLine(static_cast<int>(x), static_cast<float>(toolbarHeight),
+                           static_cast<float>(noteAreaHeight));
     }
 
     for (auto* note : clip->getSequence().getNotes())
@@ -63,7 +66,10 @@ void PianoRollComponent::paint(juce::Graphics& g)
         auto bounds = getNoteBounds(*note).reduced(1);
         const bool selected = note->getNoteNumber() == selectedPitch
             && std::abs(note->getStartBeat().inBeats() - selectedStartBeat) < 0.0001;
-        g.setColour((selected ? EmberColours::sage : EmberColours::ember).withAlpha(0.78f));
+        auto noteColour = selected ? EmberColours::sage : EmberColours::ember;
+        if (note->isMute())
+            noteColour = noteColour.withSaturation(0.2f).darker(0.25f);
+        g.setColour(noteColour.withAlpha(note->isMute() ? 0.45f : 0.78f));
         g.fillRoundedRectangle(bounds.toFloat(), 2.0f);
         g.setColour((selected ? EmberColours::sage : EmberColours::ember).brighter(0.35f));
         g.drawRoundedRectangle(bounds.toFloat(), 2.0f, 1.0f);
@@ -95,7 +101,7 @@ void PianoRollComponent::paint(juce::Graphics& g)
 
 void PianoRollComponent::mouseDoubleClick(const juce::MouseEvent& event)
 {
-    if (event.x < keyboardWidth || event.y >= getHeight() - controllerLaneHeight
+    if (event.y < toolbarHeight || event.x < keyboardWidth || event.y >= getHeight() - controllerLaneHeight
         || findNoteAt(event.getPosition()) != nullptr)
         return;
     const auto beat = std::round(beatFromX(event.x) * 4.0) / 4.0;
@@ -104,6 +110,20 @@ void PianoRollComponent::mouseDoubleClick(const juce::MouseEvent& event)
 
 void PianoRollComponent::mouseDown(const juce::MouseEvent& event)
 {
+    if (event.y < toolbarHeight)
+    {
+        const std::array<ProjectTool, 7> tools {
+            ProjectTool::object, ProjectTool::draw, ProjectTool::erase, ProjectTool::split,
+            ProjectTool::glue, ProjectTool::mute, ProjectTool::zoom
+        };
+        const int index = event.x / 64;
+        if (juce::isPositiveAndBelow(index, static_cast<int>(tools.size())))
+        {
+            activeTool = tools[static_cast<size_t>(index)];
+            repaint();
+        }
+        return;
+    }
     if (event.y >= getHeight() - controllerLaneHeight && event.x >= keyboardWidth)
     {
         const int value = juce::jlimit(0, 127,
@@ -118,6 +138,35 @@ void PianoRollComponent::mouseDown(const juce::MouseEvent& event)
         selectedLengthBeats = note->getLengthBeats().inBeats();
         selectedVelocity = note->getVelocity();
         const auto bounds = getNoteBounds(*note);
+        if (activeTool == ProjectTool::erase)
+        {
+            editHolder.removeMidiNoteAt(selectedPitch, selectedStartBeat);
+            selectedPitch = -1;
+            return;
+        }
+        if (activeTool == ProjectTool::split)
+        {
+            editHolder.splitMidiNote(selectedPitch, selectedStartBeat,
+                                     std::round(beatFromX(event.x) * 4.0) / 4.0);
+            return;
+        }
+        if (activeTool == ProjectTool::glue)
+        {
+            editHolder.glueMidiNote(selectedPitch, selectedStartBeat);
+            return;
+        }
+        if (activeTool == ProjectTool::mute)
+        {
+            editHolder.setMidiNoteMuted(selectedPitch, selectedStartBeat, !note->isMute());
+            return;
+        }
+        if (activeTool == ProjectTool::zoom)
+        {
+            pixelsPerBeat = juce::jlimit(20.0, 600.0,
+                pixelsPerBeat * (event.mods.isAltDown() ? 0.72 : 1.38));
+            repaint();
+            return;
+        }
         noteDragMode = event.x >= bounds.getRight() - 6 ? NoteDragMode::resize : NoteDragMode::move;
         if (event.mods.isRightButtonDown())
         {
@@ -126,6 +175,13 @@ void PianoRollComponent::mouseDown(const juce::MouseEvent& event)
             noteDragMode = NoteDragMode::none;
         }
         repaint();
+        return;
+    }
+    if (activeTool == ProjectTool::draw && event.x >= keyboardWidth
+        && event.y < getHeight() - controllerLaneHeight)
+    {
+        editHolder.addMidiNote(pitchFromY(event.y),
+            std::round(beatFromX(event.x) * 4.0) / 4.0, 0.25, 96);
         return;
     }
     const int pitch = pitchFromY(event.y);
@@ -179,7 +235,7 @@ void PianoRollComponent::mouseWheelMove(const juce::MouseEvent& event, const juc
 
 int PianoRollComponent::pitchFromY(int y) const
 {
-    return juce::jlimit(0, 127, topPitch - static_cast<int>(y / pixelsPerNote));
+    return juce::jlimit(0, 127, topPitch - static_cast<int>((y - toolbarHeight) / pixelsPerNote));
 }
 
 double PianoRollComponent::beatFromX(int x) const
@@ -191,17 +247,38 @@ juce::Rectangle<int> PianoRollComponent::getNoteBounds(const te::MidiNote& note)
 {
     const int x = keyboardWidth + static_cast<int>(note.getStartBeat().inBeats() * pixelsPerBeat);
     const int width = juce::jmax(5, static_cast<int>(note.getLengthBeats().inBeats() * pixelsPerBeat));
-    const int y = static_cast<int>((topPitch - note.getNoteNumber()) * pixelsPerNote);
+    const int y = toolbarHeight + static_cast<int>((topPitch - note.getNoteNumber()) * pixelsPerNote);
     return { x, y, width, static_cast<int>(pixelsPerNote) };
 }
 
 te::MidiNote* PianoRollComponent::findNoteAt(juce::Point<int> point) const
 {
     auto* clip = dynamic_cast<te::MidiClip*>(editHolder.getSelectedClip());
-    if (clip == nullptr || point.x < keyboardWidth || point.y >= getHeight() - controllerLaneHeight)
+    if (clip == nullptr || point.y < toolbarHeight || point.x < keyboardWidth
+        || point.y >= getHeight() - controllerLaneHeight)
         return nullptr;
     for (auto* note : clip->getSequence().getNotes())
         if (getNoteBounds(*note).contains(point))
             return note;
     return nullptr;
+}
+
+void PianoRollComponent::drawToolbar(juce::Graphics& g)
+{
+    const std::array<juce::String, 7> labels { "Object", "Draw", "Erase", "Split", "Glue", "Mute", "Zoom" };
+    const std::array<ProjectTool, 7> tools {
+        ProjectTool::object, ProjectTool::draw, ProjectTool::erase, ProjectTool::split,
+        ProjectTool::glue, ProjectTool::mute, ProjectTool::zoom
+    };
+    g.setColour(EmberColours::coal);
+    g.fillRect(0, 0, getWidth(), toolbarHeight);
+    g.setFont(juce::Font(juce::FontOptions("IBM Plex Mono", 9.0f, juce::Font::bold)));
+    for (size_t index = 0; index < labels.size(); ++index)
+    {
+        const juce::Rectangle<int> bounds(static_cast<int>(index) * 64 + 2, 3, 60, 23);
+        g.setColour(tools[index] == activeTool ? EmberColours::ember : EmberColours::smoke);
+        g.fillRoundedRectangle(bounds.toFloat(), 2.0f);
+        g.setColour(tools[index] == activeTool ? EmberColours::soot : EmberColours::bone);
+        g.drawText(labels[index], bounds, juce::Justification::centred);
+    }
 }

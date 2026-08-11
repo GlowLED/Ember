@@ -2,13 +2,14 @@
 #include "EmberLookAndFeel.h"
 
 LowerZoneComponent::LowerZoneComponent(EditHolder& holder)
-    : editHolder(holder), pianoRoll(holder), audioEditor(holder), mixer(holder)
+    : editHolder(holder), pianoRoll(holder), audioEditor(holder), audioPartEditor(holder), mixer(holder)
 {
     setTitle("Lower Editor and MixConsole zone");
     for (auto* button : { &editorTab, &mixerTab, &maximiseButton, &closeButton })
         addAndMakeVisible(*button);
     addAndMakeVisible(pianoRoll);
     addAndMakeVisible(audioEditor);
+    addAndMakeVisible(audioPartEditor);
     addAndMakeVisible(mixer);
 
     editorTab.setClickingTogglesState(false);
@@ -44,6 +45,7 @@ void LowerZoneComponent::resized()
     maximiseButton.setBounds(header.removeFromRight(82));
     pianoRoll.setBounds(area);
     audioEditor.setBounds(area);
+    audioPartEditor.setBounds(area);
     mixer.setBounds(area);
 }
 
@@ -67,8 +69,11 @@ void LowerZoneComponent::setMaximised(bool shouldMaximise)
 void LowerZoneComponent::updateEditorType()
 {
     const bool showEditor = activeTab == Tab::editor;
+    const bool isAudioPart = dynamic_cast<te::ContainerClip*>(editHolder.getSelectedClip()) != nullptr;
     const bool isAudio = dynamic_cast<te::WaveAudioClip*>(editHolder.getSelectedClip()) != nullptr;
-    pianoRoll.setVisible(showEditor && !isAudio);
+    const bool isMidi = dynamic_cast<te::MidiClip*>(editHolder.getSelectedClip()) != nullptr;
+    pianoRoll.setVisible(showEditor && isMidi);
     audioEditor.setVisible(showEditor && isAudio);
+    audioPartEditor.setVisible(showEditor && isAudioPart);
     mixer.setVisible(!showEditor);
 }

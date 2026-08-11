@@ -28,6 +28,7 @@ private:
     juce::TextButton undoButton { "Undo" };
     juce::TextButton redoButton { "Redo" };
     juce::ToggleButton metronomeButton { "Click" };
+    juce::ToggleButton punchButton { "Punch" };
     juce::TextButton inspectorButton { "Inspector" };
     juce::TextButton editorButton { "Editor" };
     juce::TextButton browserButton { "Browser" };
@@ -37,6 +38,8 @@ private:
     juce::ComboBox timeFormat;
 
     juce::Label positionLabel;
+    juce::Label leftLocatorLabel;
+    juce::Label rightLocatorLabel;
     juce::Label tempoLabel { {}, "BPM" };
     juce::Slider tempoSlider;
 

@@ -90,6 +90,7 @@ TimelineComponent::TimelineComponent(EditHolder& eh)
     addAndMakeVisible(trackHeaderResizeBar);
     audioFormatManager.registerBasicFormats();
     editHolder.addListener(this);
+    rebuildTrackHeaders();
     startTimerHz(30);
 }
 
@@ -110,7 +111,7 @@ void TimelineComponent::paint(juce::Graphics& g)
 
     g.fillAll(EmberColours::coal);
 
-    auto rulerBounds = bounds.removeFromTop(30);
+    auto rulerBounds = bounds.removeFromTop(rulerHeight);
     drawTimeRuler(g, rulerBounds);
 
     auto headerBounds = bounds.removeFromLeft(trackHeaderWidth);
@@ -118,18 +119,28 @@ void TimelineComponent::paint(juce::Graphics& g)
 
     drawTimelineGrid(g, bounds);
     drawClips(g, bounds);
+    drawRangeSelection(g);
     drawSnapGuide(g, bounds);
     drawPlayhead(g, bounds);
     drawOverview(g);
+    drawMarquee(g);
+}
+
+void TimelineComponent::paintOverChildren(juce::Graphics& g)
+{
+    drawClipDragOverlay(g);
     drawTrackDragOverlay(g);
+    drawInvalidDrawFeedback(g);
 }
 
 void TimelineComponent::resized()
 {
+    layoutTrackHeaders();
     trackHeaderResizeBar.setBounds(trackHeaderWidth - trackHeaderResizeBarWidth / 2,
                                    0,
                                    trackHeaderResizeBarWidth,
                                    getHeight());
+    trackHeaderResizeBar.toFront(false);
 }
 
 void TimelineComponent::mouseDown(const juce::MouseEvent& event)
@@ -141,19 +152,33 @@ void TimelineComponent::mouseDown(const juce::MouseEvent& event)
     clearTrackDrag();
     grabKeyboardFocus();
 
+    if (event.mods.isPopupMenu())
+    {
+        const bool modified = event.mods.isShiftDown() || event.mods.isAltDown()
+            || event.mods.isCommandDown() || event.mods.isCtrlDown();
+        const bool showToolboxNow = toolPreferences.showToolboxOnRightClick ? !modified : modified;
+        if (showToolboxNow) showToolbox(event.getPosition());
+        else showContextMenu(event);
+        return;
+    }
+
     if (event.y < rulerHeight)
     {
         if (!event.mods.isLeftButtonDown())
             return;
 
-        if (event.x < trackHeaderWidth)
+        if (event.y < 32)
         {
             selectToolAt(event.x);
             return;
         }
 
+        if (event.y < 56)
+            return;
+
         dragMode = DragMode::rulerSeek;
-        editHolder.setPosition(getTimeFromX(event.x - trackHeaderWidth));
+        if (event.x >= trackHeaderWidth)
+            editHolder.setPosition(getTimeFromX(event.x - trackHeaderWidth));
         return;
     }
 
@@ -166,52 +191,143 @@ void TimelineComponent::mouseDown(const juce::MouseEvent& event)
         auto tracks = editHolder.getAudioTracks();
         if (juce::isPositiveAndBelow(trackIndex, tracks.size()))
         {
-            editHolder.selectTrack(tracks[trackIndex]->itemID);
+            auto* track = tracks[trackIndex];
             auto controls = getTrackControlsBounds(trackIndex);
+            if (pixelsPerTrack >= 48.0)
             for (int control = 0; control < 3; ++control)
             {
                 const auto button = controls.removeFromLeft(28).reduced(2);
                 if (!button.contains(event.getPosition()))
                     continue;
 
+                const auto role = editHolder.getTrackRole(track->itemID);
+                if (control == 2 && (role == TrackRole::group || role == TrackRole::fxChannel))
+                    return;
+                editHolder.selectTrack(track->itemID);
                 if (control == 0) editHolder.toggleSelectedTrackMute();
                 else if (control == 1) editHolder.toggleSelectedTrackSolo();
                 else editHolder.toggleSelectedTrackArm();
                 return;
             }
 
+            const auto mode = event.mods.isShiftDown() ? SelectionMode::extend
+                                                       : SelectionMode::replace;
+            editHolder.selectTrack(track->itemID, mode);
+            if (!editHolder.isTrackSelected(track->itemID))
+                return;
             const auto trackBounds = getTrackHeaderBounds(trackIndex);
-            const bool isColourStrip = event.x < 8 && trackBounds.contains(event.getPosition());
-            if (event.mods.isLeftButtonDown()
-                && (isColourStrip || getTrackNameBounds(trackIndex).contains(event.getPosition())))
-            {
-                trackDrag.trackID = tracks[trackIndex]->itemID;
-                trackDrag.mouseDownPosition = event.getPosition();
-                trackDrag.sourceIndex = trackIndex;
-                trackDrag.pointerY = event.y;
-                trackDrag.grabOffsetY = event.y - trackBounds.getY();
-            }
+            trackDrag.trackID = track->itemID;
+            trackDrag.mouseDownPosition = event.getPosition();
+            trackDrag.sourceIndex = trackIndex;
+            trackDrag.pointerY = event.y;
+            trackDrag.grabOffsetY = event.y - trackBounds.getY();
+        }
+        return;
+    }
+
+    if (activeTool == ProjectTool::range && event.x >= trackHeaderWidth)
+    {
+        const auto current = resolveSnap(getTimeFromX(event.x - trackHeaderWidth),
+                                         SnapOperation::range, nullptr, false).time;
+        const auto tracks = editHolder.getAudioTracks();
+        const int trackIndex = getTrackFromY(event.y - rulerHeight);
+        const auto existing = editHolder.getSelectionRange();
+        const bool inside = existing.isValid()
+            && juce::isPositiveAndBelow(trackIndex, tracks.size())
+            && existing.trackIDs.contains(tracks[trackIndex]->itemID)
+            && existing.time.contains(current);
+        if (inside)
+        {
+            rangeDragOriginal = existing;
+            rangeMoveAnchor = current;
+            rangeMoveAnchorTrack = trackIndex;
+            dragMode = DragMode::rangeMove;
+        }
+        else
+        {
+            rangeAnchor = current;
+            rangeAnchorTrack = trackIndex;
+            dragMode = DragMode::range;
+            SelectionRange selection;
+            selection.time = { rangeAnchor, rangeAnchor + tracktion::TimeDuration::fromSeconds(0.01) };
+            if (juce::isPositiveAndBelow(trackIndex, tracks.size()))
+                selection.trackIDs.add(tracks[trackIndex]->itemID);
+            editHolder.setSelectionRange(std::move(selection));
         }
         return;
     }
 
     if (auto* clip = findClipAt(event.getPosition()))
     {
-        editHolder.selectClip(clip->itemID);
+        if (activeTool == ProjectTool::object)
+            editHolder.clearSelectionRange();
         const auto clickTime = getTimeFromX(event.x - trackHeaderWidth);
-        if (activeTool == Tool::split)
+        if (activeTool == ProjectTool::split)
         {
+            editHolder.selectClip(clip->itemID);
             const auto snapped = resolveSnap(clickTime, SnapOperation::split, clip,
-                                             event.mods.isAltDown());
+                                             false);
+            const auto end = clip->getPosition().getEnd();
+            const auto repeat = snapped.time - clip->getPosition().getStart();
             editHolder.splitSelectedClip(snapped.time);
+            if (event.mods.isAltDown() && repeat > tracktion::TimeDuration())
+                for (auto at = snapped.time + repeat; at < end; at = at + repeat)
+                    editHolder.splitSelectedClip(at);
             activeSnapGuide.reset();
             return;
         }
-        if (activeTool == Tool::mute)
+        if (activeTool == ProjectTool::glue)
         {
-            editHolder.setSelectedClipMuted(!clip->isMuted());
+            editHolder.selectClip(clip->itemID);
+            editHolder.glueSelectedClips(event.mods.isAltDown());
             return;
         }
+        if (activeTool == ProjectTool::erase)
+        {
+            editHolder.eraseClipAndFollowing(clip->itemID, event.mods.isAltDown());
+            return;
+        }
+        if (activeTool == ProjectTool::mute)
+        {
+            if (!editHolder.isClipSelected(clip->itemID))
+                editHolder.selectClip(clip->itemID);
+            mutePaintState = !clip->isMuted();
+            mutePaintVisited.clear();
+            mutePaintVisited.insert(clip->itemID.getRawID());
+            editHolder.beginClipEditGesture(mutePaintState ? "Paint clip mute" : "Paint clip unmute");
+            editHolder.setSelectedClipsMuted(mutePaintState, false);
+            dragMode = DragMode::mutePaint;
+            return;
+        }
+        if (activeTool == ProjectTool::zoom)
+        {
+            setHorizontalZoom(pixelsPerSecond * (event.mods.isAltDown() ? 0.72 : 1.38));
+            return;
+        }
+        if (activeTool == ProjectTool::play)
+        {
+            editHolder.startAudition({ clickTime, clip->getPosition().getEnd() });
+            return;
+        }
+        if (activeTool == ProjectTool::colour)
+        {
+            editHolder.selectClip(clip->itemID,
+                event.mods.isShiftDown() ? SelectionMode::toggle : SelectionMode::replace);
+            editHolder.setSelectedClipsColour(editHolder.getTrackColour(clip->getTrack()->itemID));
+            return;
+        }
+
+        const auto mode = event.mods.isShiftDown() ? SelectionMode::toggle
+                                                   : SelectionMode::replace;
+        if (mode == SelectionMode::extend && editHolder.isClipSelected(clip->itemID))
+            editHolder.setSelectedClips(editHolder.getSelectedClipIDs(), clip->itemID);
+        else if (mode != SelectionMode::replace || !editHolder.isClipSelected(clip->itemID))
+            editHolder.selectClip(clip->itemID, mode);
+        else
+            editHolder.setSelectedClips(editHolder.getSelectedClipIDs(), clip->itemID);
+        if (!editHolder.isClipSelected(clip->itemID))
+            return;
+
         originalClipRange = clip->getPosition().time;
         dragAnchorTime = clickTime;
         auto tracks = editHolder.getAudioTracks();
@@ -242,30 +358,63 @@ void TimelineComponent::mouseDown(const juce::MouseEvent& event)
         const auto gestureName = dragMode == DragMode::move ? "Move clip"
             : (dragMode == DragMode::fadeIn || dragMode == DragMode::fadeOut) ? "Set clip fades"
             : "Trim clip";
-        editHolder.beginClipEditGesture(gestureName);
+        if (dragMode == DragMode::move)
+        {
+            clipDragOrigins.clear();
+            for (auto id : editHolder.getSelectedClipIDs())
+                if (auto* selected = te::findClipForID(*edit, id))
+                    if (auto* owner = dynamic_cast<te::AudioTrack*>(selected->getTrack()))
+                        clipDragOrigins.push_back({ id, tracks.indexOf(owner), selected->getPosition().getStart() });
+            clipDragDelta = {};
+            clipDragTrackDelta = 0;
+            clipDragValid = true;
+            clipDragCopy = false;
+            clipDragSharedCopy = false;
+            clipDragActive = false;
+        }
+        else
+            editHolder.beginClipEditGesture(gestureName);
     }
     else
     {
-        if (activeTool == Tool::range)
+        if (activeTool == ProjectTool::range)
         {
             const auto raw = getTimeFromX(event.x - trackHeaderWidth);
             rangeAnchor = resolveSnap(raw, SnapOperation::range, nullptr,
-                                      event.mods.isAltDown()).time;
+                                      false).time;
+            rangeAnchorTrack = getTrackFromY(event.y - rulerHeight);
             dragMode = DragMode::range;
-            editHolder.setLoopRange({ rangeAnchor, rangeAnchor + tracktion::TimeDuration::fromSeconds(0.01) });
+            const auto tracks = editHolder.getAudioTracks();
+            SelectionRange selection;
+            selection.time = { rangeAnchor, rangeAnchor + tracktion::TimeDuration::fromSeconds(0.01) };
+            if (juce::isPositiveAndBelow(rangeAnchorTrack, tracks.size()))
+                selection.trackIDs.add(tracks[rangeAnchorTrack]->itemID);
+            editHolder.setSelectionRange(std::move(selection));
             return;
         }
-        if (activeTool == Tool::draw)
+        if (activeTool == ProjectTool::draw)
         {
-            const int trackIndex = getTrackFromY(event.y - rulerHeight);
-            const auto raw = getTimeFromX(event.x - trackHeaderWidth);
-            const auto start = resolveSnap(raw, SnapOperation::draw, nullptr,
-                                           event.mods.isAltDown()).time;
-            editHolder.createMidiClip(trackIndex, { start, tracktion::TimeDuration::fromSeconds(4.0) });
-            activeSnapGuide.reset();
+            drawTrackIndex = getTrackFromY(event.y - rulerHeight);
+            drawAnchor = resolveSnap(getTimeFromX(event.x - trackHeaderWidth),
+                                     SnapOperation::draw, nullptr, false).time;
+            dragMode = DragMode::drawPart;
             return;
         }
-        editHolder.clearSelection();
+        if (activeTool == ProjectTool::zoom)
+        {
+            marqueeAnchor = event.getPosition();
+            marqueeBounds = { marqueeAnchor.x, marqueeAnchor.y, 0, 0 };
+            dragMode = DragMode::zoomMarquee;
+            return;
+        }
+        marqueeAnchor = event.getPosition();
+        marqueeBounds = { marqueeAnchor.x, marqueeAnchor.y, 0, 0 };
+        marqueeBaseSelection = editHolder.getSelectedClipIDs();
+        marqueeAdditive = event.mods.isShiftDown();
+        dragMode = DragMode::marquee;
+        editHolder.clearSelectionRange();
+        if (!marqueeAdditive)
+            editHolder.clearSelection();
     }
 }
 
@@ -295,6 +444,26 @@ void TimelineComponent::mouseDrag(const juce::MouseEvent& event)
 
     if (event.mods.isLeftButtonDown() && dragMode != DragMode::none)
     {
+        if (dragMode == DragMode::mutePaint)
+        {
+            if (auto* clip = findClipAt(event.getPosition()); clip != nullptr
+                && mutePaintVisited.insert(clip->itemID.getRawID()).second)
+            {
+                editHolder.selectClip(clip->itemID);
+                editHolder.setSelectedClipsMuted(mutePaintState, false);
+            }
+            return;
+        }
+        if (dragMode == DragMode::marquee || dragMode == DragMode::zoomMarquee)
+        {
+            marqueeBounds = juce::Rectangle<int>::leftTopRightBottom(
+                juce::jmin(marqueeAnchor.x, event.x), juce::jmin(marqueeAnchor.y, event.y),
+                juce::jmax(marqueeAnchor.x, event.x), juce::jmax(marqueeAnchor.y, event.y));
+            if (dragMode == DragMode::marquee)
+                updateMarqueeSelection();
+            repaint();
+            return;
+        }
         const auto current = getTimeFromX(event.x - trackHeaderWidth);
         if (dragMode == DragMode::rulerSeek)
         {
@@ -304,44 +473,79 @@ void TimelineComponent::mouseDrag(const juce::MouseEvent& event)
         if (dragMode == DragMode::range)
         {
             const auto snapped = resolveSnap(current, SnapOperation::range, nullptr,
-                                             event.mods.isAltDown());
+                                             false);
             const auto start = juce::jmin(rangeAnchor, snapped.time);
             const auto end = juce::jmax(rangeAnchor, snapped.time);
             if (end > start)
-                editHolder.setLoopRange({ start, end });
+            {
+                SelectionRange selection;
+                selection.time = { start, end };
+                const auto tracks = editHolder.getAudioTracks();
+                const int currentTrack = getTrackFromY(event.y - rulerHeight);
+                const int first = juce::jlimit(0, tracks.size() - 1,
+                                               juce::jmin(rangeAnchorTrack, currentTrack));
+                const int last = juce::jlimit(0, tracks.size() - 1,
+                                              juce::jmax(rangeAnchorTrack, currentTrack));
+                for (int index = first; index <= last && juce::isPositiveAndBelow(index, tracks.size()); ++index)
+                    selection.trackIDs.add(tracks[index]->itemID);
+                editHolder.setSelectionRange(std::move(selection));
+            }
+            return;
+        }
+        if (dragMode == DragMode::rangeMove)
+        {
+            const auto snapped = resolveSnap(current, SnapOperation::range, nullptr, false,
+                                             rangeMoveAnchor);
+            auto newStart = rangeDragOriginal.time.getStart() + (snapped.time - rangeMoveAnchor);
+            if (newStart < tracktion::TimePosition())
+                newStart = {};
+            const auto tracks = editHolder.getAudioTracks();
+            const int trackDelta = getTrackFromY(event.y - rulerHeight) - rangeMoveAnchorTrack;
+            juce::Array<te::EditItemID> targets;
+            bool valid = true;
+            for (auto sourceID : rangeDragOriginal.trackIDs)
+            {
+                int sourceIndex = -1;
+                for (int index = 0; index < tracks.size(); ++index)
+                    if (tracks[index]->itemID == sourceID) { sourceIndex = index; break; }
+                const int targetIndex = sourceIndex + trackDelta;
+                if (!juce::isPositiveAndBelow(targetIndex, tracks.size()))
+                {
+                    valid = false;
+                    break;
+                }
+                targets.add(tracks[targetIndex]->itemID);
+            }
+            if (valid)
+                editHolder.setSelectionRange({ rangeDragOriginal.time.movedToStartAt(newStart), targets });
+            return;
+        }
+        if (dragMode == DragMode::drawPart)
+        {
+            activeSnapGuide = resolveSnap(current, SnapOperation::draw, nullptr, false).time;
+            repaint();
             return;
         }
         const auto delta = current - dragAnchorTime;
         if (dragMode == DragMode::move)
         {
-            const auto rawStart = originalClipRange.getStart() + delta;
-            const auto& settings = editHolder.getTimelineSettings();
-            if (settings.snapEnabled && !event.mods.isAltDown()
-                && settings.snapType == TimelineSnapType::shuffle)
-            {
-                activeSnapGuide.reset();
-                editHolder.shuffleSelectedClip(rawStart, false);
-            }
-            else
-            {
-                auto* selected = editHolder.getSelectedClip();
-                const auto snapped = resolveSnap(rawStart, SnapOperation::move, selected,
-                                                 event.mods.isAltDown(), originalClipRange.getStart());
-                editHolder.moveSelectedClip(snapped.time, false);
-            }
+            juce::ignoreUnused(delta);
+            updateClipDrag(event);
+            repaint();
+            return;
         }
         else if (dragMode == DragMode::trimStart)
         {
             auto* selected = editHolder.getSelectedClip();
             const auto snapped = resolveSnap(current, SnapOperation::trim, selected,
-                                             event.mods.isAltDown());
+                                             event.mods.isCommandDown() || event.mods.isCtrlDown());
             editHolder.trimSelectedClip(snapped.time, originalClipRange.getEnd(), false);
         }
         else if (dragMode == DragMode::trimEnd)
         {
             auto* selected = editHolder.getSelectedClip();
             const auto snapped = resolveSnap(current, SnapOperation::trim, selected,
-                                             event.mods.isAltDown());
+                                             event.mods.isCommandDown() || event.mods.isCtrlDown());
             editHolder.trimSelectedClip(originalClipRange.getStart(), snapped.time, false);
         }
         else if (auto* audio = dynamic_cast<te::AudioClipBase*>(editHolder.getSelectedClip()))
@@ -364,8 +568,6 @@ void TimelineComponent::mouseUp(const juce::MouseEvent& event)
 {
     if (trackDrag.trackID.isValid())
     {
-        const auto trackID = trackDrag.trackID;
-        const int sourceIndex = trackDrag.sourceIndex;
         const bool shouldCommit = trackDrag.active;
         if (shouldCommit)
             updateTrackDrag(event.y);
@@ -374,27 +576,100 @@ void TimelineComponent::mouseUp(const juce::MouseEvent& event)
 
         if (shouldCommit && insertionSlot >= 0)
         {
-            const int targetIndex = insertionSlot > sourceIndex ? insertionSlot - 1 : insertionSlot;
-            editHolder.reorderTrack(trackID, targetIndex);
+            const auto tracks = editHolder.getAudioTracks();
+            int selectedBeforeSlot = 0;
+            for (int index = 0; index < insertionSlot && index < tracks.size(); ++index)
+                if (editHolder.getSelectedTrackIDs().contains(tracks[index]->itemID))
+                    ++selectedBeforeSlot;
+            editHolder.reorderTracks(editHolder.getSelectedTrackIDs(), insertionSlot - selectedBeforeSlot);
         }
         return;
     }
 
+    if (dragMode == DragMode::rangeMove)
+    {
+        const auto preview = editHolder.getSelectionRange();
+        editHolder.setSelectionRange(rangeDragOriginal);
+        if (event.getDistanceFromDragStart() >= trackDragThreshold)
+            editHolder.moveSelectionRange(preview.time.getStart(), preview.trackIDs,
+                                          event.mods.isAltDown());
+    }
+    else if (dragMode == DragMode::drawPart)
+    {
+        const auto end = resolveSnap(getTimeFromX(event.x - trackHeaderWidth),
+                                     SnapOperation::draw, nullptr, false).time;
+        tryCreatePartAt({ event.x, rulerHeight + static_cast<int>(
+            drawTrackIndex * pixelsPerTrack - verticalOffsetPixels) + 2 }, end);
+    }
+    else if (dragMode == DragMode::zoomMarquee)
+    {
+        if (marqueeBounds.getWidth() >= 8)
+        {
+            const auto start = getTimeFromX(marqueeBounds.getX() - trackHeaderWidth);
+            const auto end = getTimeFromX(marqueeBounds.getRight() - trackHeaderWidth);
+            if (end > start)
+            {
+                horizontalOffsetSeconds = start.inSeconds();
+                pixelsPerSecond = juce::jlimit(20.0, 1000.0,
+                    static_cast<double>(getWidth() - trackHeaderWidth) / (end - start).inSeconds());
+            }
+        }
+        else
+            setHorizontalZoom(pixelsPerSecond * (event.mods.isAltDown() ? 0.72 : 1.38));
+    }
+    else if (dragMode == DragMode::move && clipDragActive && !clipDragOrigins.empty())
+    {
+        if (clipDragValid)
+        {
+            const auto tracks = editHolder.getAudioTracks();
+            std::vector<ClipPlacement> placements;
+            for (const auto& origin : clipDragOrigins)
+            {
+                const int targetIndex = origin.trackIndex + clipDragTrackDelta;
+                if (juce::isPositiveAndBelow(targetIndex, tracks.size()))
+                    placements.push_back({ origin.clipID, tracks[targetIndex]->itemID,
+                                           origin.start + clipDragDelta });
+            }
+            if (placements.size() == clipDragOrigins.size())
+                editHolder.placeSelectedClips(placements, clipDragCopy, true, clipDragSharedCopy);
+        }
+        clipDragOrigins.clear();
+    }
+
+    clipDragOrigins.clear();
+    clipDragActive = false;
+    mutePaintVisited.clear();
     dragMode = DragMode::none;
+    marqueeBounds = {};
     activeSnapGuide.reset();
     repaint();
 }
 
 void TimelineComponent::mouseDoubleClick(const juce::MouseEvent& event)
 {
-    if (event.x <= trackHeaderWidth || event.y <= rulerHeight || findClipAt(event.getPosition()) != nullptr)
+    if (event.y <= rulerHeight)
         return;
-    const int trackIndex = getTrackFromY(event.y - rulerHeight);
-    const auto raw = getTimeFromX(event.x - trackHeaderWidth);
-    const auto start = resolveSnap(raw, SnapOperation::draw, nullptr,
-                                   event.mods.isAltDown()).time;
-    editHolder.createMidiClip(trackIndex, { start, tracktion::TimeDuration::fromSeconds(4.0) });
-    activeSnapGuide.reset();
+    if (event.x <= trackHeaderWidth)
+    {
+        const auto tracks = editHolder.getAudioTracks();
+        const int trackIndex = getTrackFromY(event.y - rulerHeight);
+        if (juce::isPositiveAndBelow(trackIndex, tracks.size())
+            && getTrackNameBounds(trackIndex).contains(event.getPosition()))
+            renameTrack(tracks[trackIndex]->itemID);
+        return;
+    }
+    if (auto* clip = findClipAt(event.getPosition()))
+    {
+        if (editHolder.isClipSelected(clip->itemID))
+            editHolder.setSelectedClips(editHolder.getSelectedClipIDs(), clip->itemID);
+        else
+            editHolder.selectClip(clip->itemID);
+        if (onOpenEditor)
+            onOpenEditor();
+        return;
+    }
+    if (activeTool == ProjectTool::object || activeTool == ProjectTool::draw)
+        tryCreatePartAt(event.getPosition());
 }
 
 void TimelineComponent::mouseWheelMove(const juce::MouseEvent& event, const juce::MouseWheelDetails& wheel)
@@ -407,9 +682,10 @@ void TimelineComponent::mouseWheelMove(const juce::MouseEvent& event, const juce
         horizontalOffsetSeconds = juce::jmax(0.0,
             anchorBefore - static_cast<double>(event.x - trackHeaderWidth) / pixelsPerSecond);
     }
-    else if (event.mods.isAltDown())
+    else if (event.mods.isCommandDown() && event.mods.isShiftDown())
     {
         pixelsPerTrack = juce::jlimit(36.0, 140.0, pixelsPerTrack * (wheel.deltaY > 0.0f ? 1.1 : 1.0 / 1.1));
+        layoutTrackHeaders();
     }
     else if (event.mods.isShiftDown() || std::abs(wheel.deltaX) > std::abs(wheel.deltaY))
     {
@@ -422,34 +698,25 @@ void TimelineComponent::mouseWheelMove(const juce::MouseEvent& event, const juce
                                             verticalOffsetPixels - wheel.deltaY * 240.0);
     }
     verticalOffsetPixels = juce::jlimit(0.0, getMaxVerticalOffset(), verticalOffsetPixels);
+    layoutTrackHeaders();
     repaint();
 }
 
 bool TimelineComponent::keyPressed(const juce::KeyPress& key)
 {
-    if (trackDrag.trackID.isValid() && key == juce::KeyPress::escapeKey)
+    if ((trackDrag.trackID.isValid() || dragMode != DragMode::none)
+        && key == juce::KeyPress::escapeKey)
     {
         clearTrackDrag();
+        clipDragOrigins.clear();
+        clipDragActive = false;
+        mutePaintVisited.clear();
+        marqueeBounds = {};
+        dragMode = DragMode::none;
+        repaint();
         return true;
     }
-    if (key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey)
-        return editHolder.deleteSelectedClip();
-    if (key.getTextCharacter() == 's' || key.getTextCharacter() == 'S')
-        return editHolder.splitSelectedClip(editHolder.getPosition());
-    if (key.getTextCharacter() == 'd' || key.getTextCharacter() == 'D')
-        return editHolder.duplicateSelectedClip();
-    if (key.getTextCharacter() == 'x' || key.getTextCharacter() == 'X')
-        return editHolder.crossfadeSelectedClip();
-    if (key.getTextCharacter() == 'j' || key.getTextCharacter() == 'J')
-    {
-        editHolder.toggleTimelineSnap();
-        return true;
-    }
-    if (key == juce::KeyPress('z', juce::ModifierKeys::commandModifier, 0))
-    {
-        editHolder.undo();
-        return true;
-    }
+    // Editing shortcuts intentionally bubble to MainComponent's ApplicationCommandManager.
     return false;
 }
 
@@ -470,19 +737,32 @@ void TimelineComponent::filesDropped(const juce::StringArray& files, int x, int 
     if (x <= trackHeaderWidth || y <= rulerHeight)
         return;
     const int trackIndex = getTrackFromY(y - rulerHeight);
+    const auto tracks = editHolder.getAudioTracks();
+    if (!juce::isPositiveAndBelow(trackIndex, tracks.size()))
+        return;
+
+    bool containsMidi = false;
+    for (const auto& path : files)
+    {
+        const auto extension = juce::File(path).getFileExtension().toLowerCase();
+        const bool isMidi = extension == ".mid" || extension == ".midi";
+        const bool isAudio = extension == ".wav" || extension == ".flac" || extension == ".ogg"
+            || extension == ".mp3";
+        if ((!isMidi && !isAudio)
+            || !editHolder.canPlaceClipKindOnTrack(isMidi ? ClipKind::midiPart : ClipKind::audioEvent,
+                                                    tracks[trackIndex]->itemID))
+            return; // Reject the whole drop before creating any clip.
+        containsMidi = containsMidi || isMidi;
+    }
+
+    if (containsMidi)
+        editHolder.selectTrack(tracks[trackIndex]->itemID);
     const auto rawPosition = getTimeFromX(x - trackHeaderWidth);
-    auto position = resolveSnap(rawPosition, SnapOperation::drop, nullptr,
-                                juce::ModifierKeys::getCurrentModifiersRealtime().isAltDown()).time;
+    auto position = resolveSnap(rawPosition, SnapOperation::drop, nullptr, false).time;
     for (const auto& path : files)
     {
         const juce::File file(path);
         const auto extension = file.getFileExtension().toLowerCase();
-        if ((extension == ".mid" || extension == ".midi") && editHolder.getEdit() != nullptr)
-        {
-            const auto tracks = editHolder.getAudioTracks();
-            if (juce::isPositiveAndBelow(trackIndex, tracks.size()))
-                editHolder.selectTrack(tracks[trackIndex]->itemID);
-        }
         auto* clip = extension == ".mid" || extension == ".midi"
             ? static_cast<te::Clip*>(editHolder.importMidiFile(file, position))
             : static_cast<te::Clip*>(editHolder.importAudioFile(file, trackIndex, position));
@@ -495,6 +775,13 @@ void TimelineComponent::filesDropped(const juce::StringArray& files, int x, int 
 
 void TimelineComponent::timerCallback()
 {
+    if (invalidDrawTrack.has_value()
+        && juce::Time::currentTimeMillis() >= invalidDrawFeedbackExpires)
+    {
+        invalidDrawTrack.reset();
+        repaint();
+    }
+
     if (trackDrag.active)
     {
         const int top = rulerHeight;
@@ -519,6 +806,7 @@ void TimelineComponent::timerCallback()
             const auto previousOffset = verticalOffsetPixels;
             verticalOffsetPixels = juce::jlimit(0.0, getMaxVerticalOffset(),
                                                 verticalOffsetPixels + scrollDelta);
+            layoutTrackHeaders();
             if (std::abs(verticalOffsetPixels - previousOffset) > 0.001)
                 updateTrackDrag(trackDrag.pointerY);
         }
@@ -536,8 +824,9 @@ void TimelineComponent::setHorizontalZoom(double ppSecond)
 
 void TimelineComponent::setVerticalZoom(double ppTrack)
 {
-    pixelsPerTrack = ppTrack;
+    pixelsPerTrack = juce::jlimit(36.0, 140.0, ppTrack);
     verticalOffsetPixels = juce::jlimit(0.0, getMaxVerticalOffset(), verticalOffsetPixels);
+    layoutTrackHeaders();
     repaint();
 }
 
@@ -887,17 +1176,13 @@ juce::Rectangle<int> TimelineComponent::getTrackNameBounds(int trackIndex) const
 
 juce::Rectangle<int> TimelineComponent::getTrackControlsBounds(int trackIndex) const
 {
-    return getTrackHeaderBounds(trackIndex).removeFromBottom(27).removeFromRight(88);
+    return TrackComponent::getControlsBounds(getTrackHeaderBounds(trackIndex)).translated(-14, 0);
 }
 
 juce::Rectangle<int> TimelineComponent::getToolButtonBounds(int toolIndex) const
 {
-    constexpr int toolCount = 5;
-    constexpr int margin = 4;
-    const int availableWidth = trackHeaderWidth - margin * 2;
-    const int left = margin + toolIndex * availableWidth / toolCount;
-    const int right = margin + (toolIndex + 1) * availableWidth / toolCount;
-    return juce::Rectangle<int>(left, 3, right - left, 24).reduced(1, 0);
+    constexpr int width = 54;
+    return { 6 + toolIndex * width, 4, width - 3, 24 };
 }
 
 int TimelineComponent::getTrackInsertionSlot(int y, int trackCount) const
@@ -923,14 +1208,364 @@ void TimelineComponent::clearTrackDrag()
         repaint();
 }
 
+void TimelineComponent::rebuildTrackHeaders()
+{
+    for (auto& header : trackHeaders)
+        removeChildComponent(header.get());
+    trackHeaders.clear();
+    const auto tracks = editHolder.getAudioTracks();
+    trackHeaders.reserve(static_cast<size_t>(tracks.size()));
+    for (int index = 0; index < tracks.size(); ++index)
+    {
+        auto header = std::make_unique<TrackComponent>(editHolder, tracks[index]->itemID, index);
+        addAndMakeVisible(*header);
+        trackHeaders.push_back(std::move(header));
+    }
+    layoutTrackHeaders();
+}
+
+void TimelineComponent::layoutTrackHeaders()
+{
+    for (int index = 0; index < static_cast<int>(trackHeaders.size()); ++index)
+    {
+        auto bounds = getTrackHeaderBounds(index);
+        trackHeaders[static_cast<size_t>(index)]->setTrackIndex(index);
+        trackHeaders[static_cast<size_t>(index)]->setBounds(bounds);
+        trackHeaders[static_cast<size_t>(index)]->setVisible(bounds.getBottom() > rulerHeight
+                                                             && bounds.getY() < getHeight());
+    }
+    trackHeaderResizeBar.toFront(false);
+}
+
+void TimelineComponent::updateClipDrag(const juce::MouseEvent& event)
+{
+    if (!clipDragActive && event.getDistanceFromDragStart() < trackDragThreshold)
+        return;
+    clipDragActive = true;
+
+    auto* edit = editHolder.getEdit();
+    auto* primary = editHolder.getSelectedClip();
+    if (edit == nullptr || primary == nullptr || clipDragOrigins.empty())
+        return;
+    const auto primaryOrigin = std::find_if(clipDragOrigins.begin(), clipDragOrigins.end(),
+        [primary](const auto& origin) { return origin.clipID == primary->itemID; });
+    if (primaryOrigin == clipDragOrigins.end())
+        return;
+
+    const auto rawStart = primaryOrigin->start
+        + (getTimeFromX(event.x - trackHeaderWidth) - dragAnchorTime);
+    const auto snapped = resolveSnap(rawStart, SnapOperation::move, primary,
+                                     false, primaryOrigin->start);
+    clipDragDelta = snapped.time - primaryOrigin->start;
+    clipDragTrackDelta = getTrackFromY(event.y - rulerHeight) - primaryOrigin->trackIndex;
+    clipDragCopy = event.mods.isAltDown();
+    clipDragSharedCopy = clipDragCopy && event.mods.isShiftDown();
+    if (event.mods.isCommandDown() || event.mods.isCtrlDown())
+    {
+        const auto deltaPixels = event.getOffsetFromDragStart();
+        if (std::abs(deltaPixels.x) >= std::abs(deltaPixels.y))
+            clipDragTrackDelta = 0;
+        else
+            clipDragDelta = {};
+    }
+    clipDragValid = true;
+    const auto tracks = editHolder.getAudioTracks();
+    for (const auto& origin : clipDragOrigins)
+    {
+        const int targetIndex = origin.trackIndex + clipDragTrackDelta;
+        auto* clip = te::findClipForID(*edit, origin.clipID);
+        const bool remainsOnLegacyTrack = !clipDragCopy && targetIndex == origin.trackIndex;
+        if (clip == nullptr || origin.start + clipDragDelta < tracktion::TimePosition()
+            || !juce::isPositiveAndBelow(targetIndex, tracks.size())
+            || (!remainsOnLegacyTrack
+                && !editHolder.canPlaceClipOnTrack(*clip, tracks[targetIndex]->itemID)))
+        {
+            clipDragValid = false;
+            break;
+        }
+    }
+}
+
+void TimelineComponent::updateMarqueeSelection()
+{
+    juce::Array<te::EditItemID> selected = marqueeAdditive ? marqueeBaseSelection
+                                                           : juce::Array<te::EditItemID>{};
+    const auto tracks = editHolder.getAudioTracks();
+    for (int trackIndex = 0; trackIndex < tracks.size(); ++trackIndex)
+        for (auto* clip : tracks[trackIndex]->getClips())
+            if (marqueeBounds.intersects(getClipBounds(*clip, trackIndex)))
+                selected.addIfNotAlreadyThere(clip->itemID);
+    editHolder.setSelectedClips(selected, selected.isEmpty() ? te::EditItemID{} : selected.getLast());
+}
+
+tracktion::TimeRange TimelineComponent::getDefaultPartRange(tracktion::TimePosition start) const
+{
+    if (auto* edit = editHolder.getEdit())
+    {
+        const auto startBeat = edit->tempoSequence.toBeats(start);
+        const auto end = edit->tempoSequence.toTime(
+            startBeat + tracktion::BeatDuration::fromBeats(4.0));
+        if (end > start)
+            return { start, end };
+    }
+    return { start, tracktion::TimeDuration::fromSeconds(4.0) };
+}
+
+bool TimelineComponent::tryCreatePartAt(juce::Point<int> point,
+                                        std::optional<tracktion::TimePosition> dragEnd)
+{
+    const int trackIndex = getTrackFromY(point.y - rulerHeight);
+    const auto tracks = editHolder.getAudioTracks();
+    if (!juce::isPositiveAndBelow(trackIndex, tracks.size()))
+    {
+        invalidDrawTrack.reset();
+        if (onContextMessage)
+            onContextMessage("Choose an Audio, Instrument or MIDI track");
+        return false;
+    }
+
+    auto* track = tracks[trackIndex];
+    const auto role = editHolder.getTrackRole(track->itemID);
+    if (role == TrackRole::group || role == TrackRole::fxChannel)
+    {
+        invalidDrawTrack = trackIndex;
+        invalidDrawFeedbackExpires = juce::Time::currentTimeMillis() + 1600;
+        if (onContextMessage)
+            onContextMessage("Parts cannot be created on Group or FX Channel tracks");
+        const auto row = getTrackHeaderBounds(trackIndex);
+        repaint(0, row.getY(), getWidth(), row.getHeight());
+        return false;
+    }
+
+    const auto raw = getTimeFromX(point.x - trackHeaderWidth);
+    auto start = resolveSnap(raw, SnapOperation::draw, nullptr, false).time;
+    auto range = getDefaultPartRange(start);
+    if (dragEnd.has_value() && *dragEnd != start)
+    {
+        const auto snappedEnd = resolveSnap(*dragEnd, SnapOperation::draw, nullptr, false).time;
+        const auto rangeStart = juce::jmin(start, snappedEnd);
+        const auto rangeEnd = juce::jmax(start, snappedEnd);
+        if (rangeEnd - rangeStart > tracktion::TimeDuration::fromSeconds(0.01))
+            range = { rangeStart, rangeEnd };
+    }
+    auto* clip = editHolder.createPartForTrack(trackIndex, range);
+    activeSnapGuide.reset();
+    invalidDrawTrack.reset();
+    if (onContextMessage)
+        onContextMessage(clip != nullptr
+            ? (role == TrackRole::audio ? "Audio Part created" : "MIDI Part created")
+            : "Unable to create Part on this track");
+    repaint();
+    return clip != nullptr;
+}
+
+void TimelineComponent::showContextMenu(const juce::MouseEvent& event)
+{
+    if (event.y < rulerHeight)
+    {
+        showCanvasMenu(getTimeFromX(event.x - trackHeaderWidth), event.getPosition());
+        return;
+    }
+    if (event.x < trackHeaderWidth)
+    {
+        const int index = getTrackFromY(event.y - rulerHeight);
+        const auto tracks = editHolder.getAudioTracks();
+        if (juce::isPositiveAndBelow(index, tracks.size()))
+            showTrackMenu(tracks[index]->itemID, event.getPosition());
+        else
+            showCanvasMenu(editHolder.getPosition(), event.getPosition());
+        return;
+    }
+    if (auto* clip = findClipAt(event.getPosition()))
+        showClipMenu(clip->itemID, getTimeFromX(event.x - trackHeaderWidth), event.getPosition());
+    else
+        showCanvasMenu(getTimeFromX(event.x - trackHeaderWidth), event.getPosition());
+}
+
+void TimelineComponent::showToolbox(juce::Point<int>)
+{
+    juce::PopupMenu menu;
+    const std::array<juce::String, 10> names {
+        "Object Selection", "Range Selection", "Split", "Glue", "Erase",
+        "Zoom", "Mute", "Draw", "Play", "Color"
+    };
+    for (int index = 0; index < 10; ++index)
+        menu.addItem(index + 1, names[static_cast<size_t>(index)], true,
+                     index == static_cast<int>(activeTool));
+    if (const int result = menu.show(); result >= 1 && result <= 10)
+        setActiveTool(result - 1);
+}
+
+void TimelineComponent::showTrackMenu(te::EditItemID trackID, juce::Point<int>)
+{
+    if (!editHolder.isTrackSelected(trackID))
+        editHolder.selectTrack(trackID);
+    juce::PopupMenu addMenu;
+    addMenu.addItem(1, "Audio Track");
+    addMenu.addItem(2, "Instrument Track");
+    addMenu.addItem(3, "MIDI Track");
+    addMenu.addItem(4, "Group Track");
+    addMenu.addItem(5, "FX Channel Track");
+    juce::PopupMenu menu;
+    menu.addSubMenu("Add Track", addMenu);
+    menu.addSeparator();
+    menu.addItem(10, "Rename…");
+    menu.addItem(11, "Track Colour…");
+    menu.addItem(12, "Duplicate Track");
+    menu.addSeparator();
+    menu.addItem(13, "Delete Track");
+    const int result = menu.show();
+    if (result >= 1 && result <= 5)
+        editHolder.addTypedTrack(static_cast<TrackRole>(result - 1));
+    else if (result == 10) renameTrack(trackID);
+    else if (result == 11) chooseTrackColour(trackID);
+    else if (result == 12) editHolder.duplicateSelectedTracks();
+    else if (result == 13)
+    {
+        bool nonEmpty = false;
+        if (auto* edit = editHolder.getEdit())
+            for (auto id : editHolder.getSelectedTrackIDs())
+                if (auto* track = dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, id)))
+                    nonEmpty = nonEmpty || !track->getClips().isEmpty();
+        if (!nonEmpty || juce::AlertWindow::showOkCancelBox(juce::AlertWindow::WarningIcon,
+                "Delete Track", "The selected track set contains clips. Delete it and all of its contents?",
+                "Delete", "Cancel", this))
+            editHolder.deleteSelectedTracks();
+    }
+}
+
+void TimelineComponent::showClipMenu(te::EditItemID clipID, tracktion::TimePosition at,
+                                     juce::Point<int>)
+{
+    if (!editHolder.isClipSelected(clipID))
+        editHolder.selectClip(clipID);
+    auto* clip = editHolder.getEdit() != nullptr ? te::findClipForID(*editHolder.getEdit(), clipID) : nullptr;
+    juce::PopupMenu menu;
+    menu.addItem(1, "Cut");
+    menu.addItem(2, "Copy");
+    menu.addItem(3, "Paste at Playhead", editHolder.hasClipClipboard());
+    menu.addItem(4, "Duplicate");
+    menu.addSeparator();
+    menu.addItem(5, "Split at Pointer");
+    menu.addItem(6, clip != nullptr && clip->isMuted() ? "Unmute" : "Mute");
+    menu.addItem(7, "Open Editor");
+    menu.addItem(9, "Events to Part", dynamic_cast<te::WaveAudioClip*>(clip) != nullptr);
+    menu.addItem(10, "Dissolve Part", dynamic_cast<te::ContainerClip*>(clip) != nullptr);
+    menu.addSeparator();
+    menu.addItem(8, "Delete");
+    const int result = menu.show();
+    if (result == 1) editHolder.cutSelectedClips();
+    else if (result == 2) editHolder.copySelectedClips();
+    else if (result == 3) editHolder.pasteClipsAt(editHolder.getPosition());
+    else if (result == 4) editHolder.duplicateSelectedClips();
+    else if (result == 5) editHolder.splitSelectedClips(at);
+    else if (result == 6 && clip != nullptr) editHolder.setSelectedClipsMuted(!clip->isMuted());
+    else if (result == 7)
+    {
+        editHolder.setSelectedClips(editHolder.getSelectedClipIDs(), clipID);
+        if (onOpenEditor)
+            onOpenEditor();
+    }
+    else if (result == 8) editHolder.deleteSelectedClips();
+    else if (result == 9) editHolder.convertSelectedAudioEventsToPart();
+    else if (result == 10) editHolder.dissolveSelectedAudioPart();
+}
+
+void TimelineComponent::showCanvasMenu(tracktion::TimePosition at, juce::Point<int>)
+{
+    juce::PopupMenu addMenu;
+    addMenu.addItem(10, "Audio Track");
+    addMenu.addItem(11, "Instrument Track");
+    addMenu.addItem(12, "MIDI Track");
+    addMenu.addItem(13, "Group Track");
+    addMenu.addItem(14, "FX Channel Track");
+    juce::PopupMenu menu;
+    menu.addItem(1, "Paste Here", editHolder.hasClipClipboard());
+    menu.addItem(2, "Select All Clips");
+    const auto range = editHolder.getSelectionRange();
+    menu.addItem(3, "Duplicate Range", range.isValid());
+    menu.addItem(4, "Delete Range", range.isValid());
+    menu.addItem(5, "Insert Silence", range.isValid());
+    menu.addSeparator();
+    menu.addSubMenu("Add Track", addMenu);
+    const int result = menu.show();
+    if (result == 1) editHolder.pasteClipsAt(at);
+    else if (result == 2) editHolder.selectAllClips();
+    else if (result == 3) editHolder.duplicateSelectionRange();
+    else if (result == 4) editHolder.deleteSelectionRange();
+    else if (result == 5) editHolder.insertSilenceAtSelectionRange();
+    else if (result >= 10 && result <= 14)
+        editHolder.addTypedTrack(static_cast<TrackRole>(result - 10));
+}
+
+void TimelineComponent::renameTrack(te::EditItemID trackID)
+{
+    auto* edit = editHolder.getEdit();
+    auto* track = edit != nullptr ? te::findTrackForID(*edit, trackID) : nullptr;
+    if (track == nullptr)
+        return;
+    juce::AlertWindow dialog("Rename Track", "Enter a clear track name.", juce::AlertWindow::NoIcon);
+    dialog.addTextEditor("name", track->getName(), "Name");
+    dialog.addButton("Rename", 1, juce::KeyPress(juce::KeyPress::returnKey));
+    dialog.addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+    if (dialog.runModalLoop() == 1)
+        editHolder.renameTrack(trackID, dialog.getTextEditorContents("name"));
+}
+
+void TimelineComponent::chooseTrackColour(te::EditItemID trackID)
+{
+    static const std::array<juce::Colour, 8> palette {
+        juce::Colour(0xff7fa79a), juce::Colour(0xffd88a4b), juce::Colour(0xff829ac7),
+        juce::Colour(0xffbd7f91), juce::Colour(0xff9b8bc2), juce::Colour(0xffc3a46f),
+        juce::Colour(0xff76a7b7), juce::Colour(0xffa58e79)
+    };
+    juce::PopupMenu menu;
+    for (int index = 0; index < static_cast<int>(palette.size()); ++index)
+        menu.addColouredItem(index + 1, "Colour " + juce::String(index + 1), palette[static_cast<size_t>(index)]);
+    const int result = menu.show();
+    if (result > 0)
+        editHolder.setTrackColour(trackID, palette[static_cast<size_t>(result - 1)]);
+}
+
+void TimelineComponent::editChanged()
+{
+    const auto tracks = editHolder.getAudioTracks();
+    bool topologyChanged = tracks.size() != static_cast<int>(trackHeaders.size());
+    if (!topologyChanged)
+        for (int index = 0; index < tracks.size(); ++index)
+            if (trackHeaders[static_cast<size_t>(index)]->getTrackID() != tracks[index]->itemID)
+            {
+                topologyChanged = true;
+                break;
+            }
+    if (topologyChanged)
+        rebuildTrackHeaders();
+    else
+        for (auto& header : trackHeaders)
+            header->repaint();
+    std::set<uint64_t> live;
+    for (auto* track : tracks)
+        for (auto* clip : track->getClips())
+            live.insert(clip->itemID.getRawID());
+    for (auto iterator = thumbnails.begin(); iterator != thumbnails.end();)
+        if (!live.contains(iterator->first))
+        {
+            iterator->second->removeChangeListener(this);
+            iterator = thumbnails.erase(iterator);
+        }
+        else
+            ++iterator;
+    repaint();
+}
+
 void TimelineComponent::drawTimeRuler(juce::Graphics& g, juce::Rectangle<int> bounds)
 {
     g.setColour(EmberColours::graphite);
     g.fillRect(bounds);
 
-    g.setColour(EmberColours::coal);
-    g.fillRect(bounds.removeFromLeft(trackHeaderWidth));
-    const std::array<juce::String, 5> tools { "SEL", "RNG", "DRW", "CUT", "MUT" };
+    const std::array<juce::String, 10> tools {
+        "OBJ", "RNG", "CUT", "GLU", "DEL", "ZOM", "MUT", "DRW", "PLY", "CLR"
+    };
     g.setFont(juce::Font(juce::FontOptions("IBM Plex Mono", 9.0f, juce::Font::bold)));
     for (int index = 0; index < static_cast<int>(tools.size()); ++index)
     {
@@ -941,19 +1576,42 @@ void TimelineComponent::drawTimeRuler(juce::Graphics& g, juce::Rectangle<int> bo
         g.drawText(tools[static_cast<size_t>(index)], toolBounds, juce::Justification::centred);
     }
 
+    auto infoBounds = juce::Rectangle<int>(0, 32, getWidth(), 24);
+    g.setColour(EmberColours::coal);
+    g.fillRect(infoBounds);
+    g.setColour(EmberColours::border);
+    g.drawHorizontalLine(infoBounds.getY(), 0.0f, static_cast<float>(getWidth()));
+    g.drawHorizontalLine(infoBounds.getBottom() - 1, 0.0f, static_cast<float>(getWidth()));
+    g.setColour(EmberColours::mutedBone);
+    juce::String info = "INFO  ";
+    const auto selection = editHolder.getSelectionRange();
+    if (selection.isValid())
+        info << "RANGE  START " << juce::String(selection.time.getStart().inSeconds(), 3)
+             << "  END " << juce::String(selection.time.getEnd().inSeconds(), 3)
+             << "  LENGTH " << juce::String(selection.time.getLength().inSeconds(), 3)
+             << "  TRACKS " << selection.trackIDs.size();
+    else if (auto* clip = editHolder.getSelectedClip())
+        info << clip->getName().toUpperCase() << "  START "
+             << juce::String(clip->getPosition().getStart().inSeconds(), 3)
+             << "  LENGTH " << juce::String(clip->getPosition().getLength().inSeconds(), 3)
+             << (clip->isMuted() ? "  MUTED" : "");
+    else
+        info << "NO EVENT OR RANGE SELECTED";
+    g.drawText(info, infoBounds.reduced(8, 0), juce::Justification::centredLeft);
+
     g.setFont(juce::Font(juce::FontOptions("IBM Plex Mono", 10.0f, juce::Font::plain)));
     for (const auto& line : buildGridLines())
     {
         const auto x = trackHeaderWidth + getXFromTime(line.time);
         if (x < trackHeaderWidth || x > getWidth())
             continue;
-        const auto height = line.level == 2 ? 16 : line.level == 1 ? 10 : 6;
+        const auto height = line.level == 2 ? 24 : line.level == 1 ? 15 : 9;
         g.setColour(line.level == 2 ? EmberColours::bone.withAlpha(0.72f)
                     : line.level == 1 ? EmberColours::mutedBone.withAlpha(0.52f)
                                       : EmberColours::mutedBone.withAlpha(0.30f));
         g.drawVerticalLine(x, static_cast<float>(rulerHeight - height), static_cast<float>(rulerHeight));
         if (line.label.isNotEmpty())
-            g.drawText(line.label, x + 4, 1, 72, rulerHeight - 4, juce::Justification::centredLeft);
+            g.drawText(line.label, x + 4, 58, 72, rulerHeight - 60, juce::Justification::centredLeft);
     }
 
     g.setColour(EmberColours::border.withAlpha(0.85f));
@@ -997,50 +1655,13 @@ void TimelineComponent::drawTrackHeaders(juce::Graphics& g, juce::Rectangle<int>
 {
     g.setColour(EmberColours::graphite);
     g.fillRect(bounds);
-
-    auto* edit = editHolder.getEdit();
-    if (edit == nullptr)
-        return;
-
-    auto audioTracks = editHolder.getAudioTracks();
-    int trackIndex = 0;
-
-    for (auto* track : audioTracks)
+    if (editHolder.getAudioTracks().isEmpty())
     {
-        const auto trackBounds = getTrackHeaderBounds(trackIndex);
-
-        const bool selected = track->itemID == editHolder.getSelectedTrackID();
-        g.setColour(selected ? EmberColours::smoke.brighter(0.08f) : EmberColours::smoke);
-        g.fillRect(trackBounds);
-        g.setColour(EmberColours::smoke.brighter(0.15f));
-        g.drawRect(trackBounds, 1);
-
-        g.setColour(EmberColours::bone);
-        g.setFont(juce::Font(juce::FontOptions(12.0f)));
-        g.setColour(editHolder.getTrackColour(track->itemID));
-        g.fillRect(trackBounds.getX(), trackBounds.getY(), 4, trackBounds.getHeight());
-        g.setColour(EmberColours::bone);
-        g.drawText(track->getName(), getTrackNameBounds(trackIndex), juce::Justification::centredLeft);
-        auto controls = getTrackControlsBounds(trackIndex);
-        const std::array<juce::String, 3> labels { "M", "S", "R" };
-        const std::array<bool, 3> states { track->isMuted(false), track->isSolo(false), editHolder.isTrackArmed(trackIndex) };
-        for (int control = 0; control < 3; ++control)
-        {
-            auto button = controls.removeFromLeft(28).reduced(2);
-            g.setColour(states[static_cast<size_t>(control)] ? (control == 2 ? EmberColours::record : EmberColours::ember)
-                                                             : EmberColours::coal);
-            g.fillRoundedRectangle(button.toFloat(), 2.0f);
-            g.setColour(EmberColours::bone);
-            g.drawText(labels[static_cast<size_t>(control)], button, juce::Justification::centred);
-        }
-
-        if (trackDrag.active && track->itemID == trackDrag.trackID)
-        {
-            g.setColour(EmberColours::soot.withAlpha(0.58f));
-            g.fillRect(trackBounds);
-        }
-
-        trackIndex++;
+        g.setColour(EmberColours::mutedBone);
+        g.setFont(juce::Font(juce::FontOptions("Atkinson Hyperlegible", 12.0f,
+                                               juce::Font::plain)));
+        g.drawFittedText("Right-click to add a track", bounds.reduced(14, 20),
+                         juce::Justification::centred, 2);
     }
 }
 
@@ -1091,73 +1712,130 @@ void TimelineComponent::drawClips(juce::Graphics& g, juce::Rectangle<int> bounds
     if (edit == nullptr)
         return;
 
-    auto audioTracks = editHolder.getAudioTracks();
-    int trackIndex = 0;
-
-    for (auto* track : audioTracks)
+    const auto audioTracks = editHolder.getAudioTracks();
+    for (int trackIndex = 0; trackIndex < audioTracks.size(); ++trackIndex)
     {
-        auto trackY = static_cast<int>(trackIndex * pixelsPerTrack - verticalOffsetPixels);
-        auto trackHeight = static_cast<int>(pixelsPerTrack);
-
+        auto* track = audioTracks[trackIndex];
+        const auto trackColour = editHolder.getTrackColour(track->itemID);
         for (auto* clip : track->getClips())
         {
-            auto clipStart = clip->getPosition().getStart();
-            auto clipEnd = clip->getPosition().getEnd();
+            const auto clipBounds = getClipBounds(*clip, trackIndex).reduced(1);
+            if (!clipBounds.intersects(bounds))
+                continue;
+            const bool selected = editHolder.isClipSelected(clip->itemID);
+            const bool primary = clip->itemID == editHolder.getSelectedClipID();
+            const bool isAudio = dynamic_cast<te::AudioClipBase*>(clip) != nullptr;
+            const bool isAudioPart = dynamic_cast<te::ContainerClip*>(clip) != nullptr;
+            auto colour = trackColour.interpolatedWith(isAudio ? EmberColours::sage : EmberColours::ember, 0.30f);
+            const auto storedColour = static_cast<juce::uint32>(static_cast<juce::int64>(
+                clip->state.getProperty("emberClipColour")));
+            if (storedColour != 0)
+                colour = juce::Colour(storedColour);
+            if (clip->isMuted())
+                colour = colour.withSaturation(colour.getSaturation() * 0.28f).darker(0.22f);
 
-            auto x1 = getXFromTime(clipStart) - bounds.getX();
-            auto x2 = getXFromTime(clipEnd) - bounds.getX();
+            g.setColour(colour.withAlpha(clip->isMuted() ? 0.40f : 0.72f));
+            g.fillRoundedRectangle(clipBounds.toFloat(), 3.0f);
+            g.setColour(trackColour);
+            g.fillRoundedRectangle(static_cast<float>(clipBounds.getX()), static_cast<float>(clipBounds.getY()),
+                                   static_cast<float>(clipBounds.getWidth()), 4.0f, 2.0f);
 
-            auto clipBounds = juce::Rectangle<int>(
-                x1 + bounds.getX(),
-                trackY + bounds.getY(),
-                x2 - x1,
-                trackHeight);
-
-            if (clipBounds.intersects(bounds))
+            auto content = clipBounds.reduced(4, 5);
+            content.removeFromTop(10);
+            if (auto* part = dynamic_cast<te::ContainerClip*>(clip))
             {
-                auto isAudio = dynamic_cast<te::WaveAudioClip*>(clip) != nullptr;
-                auto colour = isAudio ? EmberColours::sage : EmberColours::ember;
-                if (clip->isMuted())
-                    colour = EmberColours::mutedBone.darker(0.25f);
-
-                g.setColour(colour.withAlpha(0.7f));
-                g.fillRect(clipBounds.reduced(1));
-                if (auto* wave = dynamic_cast<te::WaveAudioClip*>(clip))
-                    if (auto* thumbnail = getThumbnail(*wave); thumbnail != nullptr && thumbnail->getTotalLength() > 0.0)
-                    {
-                        const double sourceStart = wave->getPosition().getOffset().inSeconds();
-                        const double sourceEnd = juce::jmin(thumbnail->getTotalLength(),
-                            sourceStart + wave->getPosition().getLength().inSeconds());
-                        g.setColour(EmberColours::bone.withAlpha(0.56f));
-                        thumbnail->drawChannels(g, clipBounds.reduced(3), sourceStart, sourceEnd, 0.85f);
-                    }
-                g.setColour(colour);
-                g.drawRect(clipBounds.reduced(1), clip->itemID == editHolder.getSelectedClipID() ? 3 : 1);
-
-                if (auto* audio = dynamic_cast<te::AudioClipBase*>(clip))
+                g.setColour(EmberColours::bone.withAlpha(clip->isMuted() ? 0.24f : 0.52f));
+                int lane = 0;
+                for (auto* child : part->getClips())
                 {
-                    g.setColour(EmberColours::ember);
-                    const auto fadeInX = clipBounds.getX() + static_cast<int>(audio->getFadeIn().inSeconds() * pixelsPerSecond);
-                    const auto fadeOutX = clipBounds.getRight() - static_cast<int>(audio->getFadeOut().inSeconds() * pixelsPerSecond);
-                    g.drawLine(static_cast<float>(clipBounds.getX()), static_cast<float>(clipBounds.getBottom()),
-                               static_cast<float>(fadeInX), static_cast<float>(clipBounds.getY()), 1.5f);
-                    g.drawLine(static_cast<float>(fadeOutX), static_cast<float>(clipBounds.getY()),
-                               static_cast<float>(clipBounds.getRight()), static_cast<float>(clipBounds.getBottom()), 1.5f);
-                    const auto handleAlpha = clip->itemID == editHolder.getSelectedClipID() ? 1.0f : 0.62f;
-                    g.setColour(EmberColours::bone.withAlpha(handleAlpha));
-                    g.fillRoundedRectangle(static_cast<float>(fadeInX - 3), static_cast<float>(clipBounds.getY() + 2),
+                    const int x1 = trackHeaderWidth + getXFromTime(child->getPosition().getStart());
+                    const int x2 = trackHeaderWidth + getXFromTime(child->getPosition().getEnd());
+                    const int laneHeight = juce::jmax(3, content.getHeight() / 3);
+                    auto eventBounds = juce::Rectangle<int>(x1, content.getY() + (lane++ % 3) * laneHeight,
+                                                            juce::jmax(2, x2 - x1), laneHeight - 1)
+                                           .getIntersection(content);
+                    if (!eventBounds.isEmpty())
+                    {
+                        g.fillRoundedRectangle(eventBounds.toFloat(), 1.5f);
+                        g.setColour(EmberColours::coal.withAlpha(0.55f));
+                        g.drawRoundedRectangle(eventBounds.toFloat(), 1.5f, 1.0f);
+                        g.setColour(EmberColours::bone.withAlpha(clip->isMuted() ? 0.24f : 0.52f));
+                    }
+                }
+            }
+            else if (auto* wave = dynamic_cast<te::WaveAudioClip*>(clip))
+            {
+                if (auto* thumbnail = getThumbnail(*wave); thumbnail != nullptr && thumbnail->getTotalLength() > 0.0)
+                {
+                    const double sourceStart = wave->getPosition().getOffset().inSeconds();
+                    const double sourceEnd = juce::jmin(thumbnail->getTotalLength(),
+                        sourceStart + wave->getPosition().getLength().inSeconds());
+                    g.setColour(EmberColours::bone.withAlpha(clip->isMuted() ? 0.25f : 0.58f));
+                    thumbnail->drawChannels(g, content, sourceStart, sourceEnd, 0.88f);
+                }
+            }
+            else if (auto* midi = dynamic_cast<te::MidiClip*>(clip))
+            {
+                const auto& notes = midi->getSequenceLooped().getNotes();
+                int low = 127, high = 0;
+                for (auto* note : notes)
+                {
+                    low = juce::jmin(low, note->getNoteNumber());
+                    high = juce::jmax(high, note->getNoteNumber());
+                }
+                if (notes.isEmpty()) { low = 48; high = 72; }
+                const int pitchSpan = juce::jmax(1, high - low + 1);
+                g.setColour(EmberColours::bone.withAlpha(clip->isMuted() ? 0.28f : 0.70f));
+                for (auto* note : notes)
+                {
+                    const auto range = note->getEditTimeRange(*midi);
+                    const int x1 = trackHeaderWidth + getXFromTime(range.getStart());
+                    const int x2 = trackHeaderWidth + getXFromTime(range.getEnd());
+                    const float pitch = static_cast<float>(high - note->getNoteNumber())
+                        / static_cast<float>(pitchSpan);
+                    const int y = content.getY() + juce::roundToInt(
+                        pitch * static_cast<float>(juce::jmax(1, content.getHeight() - 3)));
+                    const juce::Rectangle<int> noteBounds(x1, y, juce::jmax(2, x2 - x1), 3);
+                    if (noteBounds.intersects(content))
+                        g.fillRoundedRectangle(noteBounds.getIntersection(content).toFloat(), 1.0f);
+                }
+            }
+
+            if (clip->isMuted())
+            {
+                juce::Graphics::ScopedSaveState clipState(g);
+                g.reduceClipRegion(clipBounds);
+                g.setColour(EmberColours::mutedBone.withAlpha(0.22f));
+                for (int x = clipBounds.getX() - clipBounds.getHeight(); x < clipBounds.getRight(); x += 10)
+                    g.drawLine(static_cast<float>(x), static_cast<float>(clipBounds.getBottom()),
+                               static_cast<float>(x + clipBounds.getHeight()), static_cast<float>(clipBounds.getY()));
+            }
+
+            if (auto* audio = dynamic_cast<te::AudioClipBase*>(clip); audio != nullptr && !isAudioPart)
+            {
+                const auto fadeInX = clipBounds.getX() + juce::roundToInt(audio->getFadeIn().inSeconds() * pixelsPerSecond);
+                const auto fadeOutX = clipBounds.getRight() - juce::roundToInt(audio->getFadeOut().inSeconds() * pixelsPerSecond);
+                g.setColour(EmberColours::bone.withAlpha(selected ? 0.88f : 0.48f));
+                g.drawLine(static_cast<float>(clipBounds.getX()), static_cast<float>(clipBounds.getBottom()),
+                           static_cast<float>(fadeInX), static_cast<float>(clipBounds.getY() + 3), 1.2f);
+                g.drawLine(static_cast<float>(fadeOutX), static_cast<float>(clipBounds.getY() + 3),
+                           static_cast<float>(clipBounds.getRight()), static_cast<float>(clipBounds.getBottom()), 1.2f);
+                if (selected)
+                {
+                    g.fillRoundedRectangle(static_cast<float>(fadeInX - 3), static_cast<float>(clipBounds.getY() + 3),
                                            6.0f, 6.0f, 1.5f);
-                    g.fillRoundedRectangle(static_cast<float>(fadeOutX - 3), static_cast<float>(clipBounds.getY() + 2),
+                    g.fillRoundedRectangle(static_cast<float>(fadeOutX - 3), static_cast<float>(clipBounds.getY() + 3),
                                            6.0f, 6.0f, 1.5f);
                 }
-
-                g.setColour(juce::Colours::white);
-                g.setFont(juce::Font(juce::FontOptions(10.0f)));
-                g.drawText(clip->getName(), clipBounds.reduced(3), juce::Justification::centredLeft);
             }
-        }
 
-        trackIndex++;
+            g.setColour(primary ? EmberColours::ember : selected ? EmberColours::bone : colour.brighter(0.18f));
+            g.drawRoundedRectangle(clipBounds.toFloat(), 3.0f, primary ? 2.5f : selected ? 1.7f : 1.0f);
+            g.setColour(EmberColours::bone);
+            g.setFont(juce::Font(juce::FontOptions("Atkinson Hyperlegible", 10.0f, juce::Font::bold)));
+            g.drawFittedText(clip->getName(), clipBounds.reduced(6, 2).removeFromTop(14),
+                             juce::Justification::centredLeft, 1);
+        }
     }
 }
 
@@ -1230,15 +1908,128 @@ void TimelineComponent::drawOverview(juce::Graphics& g)
     g.fillRoundedRectangle(window.toFloat(), 3.5f);
 }
 
+void TimelineComponent::drawRangeSelection(juce::Graphics& g)
+{
+    const auto selection = editHolder.getSelectionRange();
+    if (!selection.isValid())
+        return;
+    const auto tracks = editHolder.getAudioTracks();
+    int first = tracks.size(), last = -1;
+    for (int index = 0; index < tracks.size(); ++index)
+        if (selection.trackIDs.contains(tracks[index]->itemID))
+        {
+            first = juce::jmin(first, index);
+            last = juce::jmax(last, index);
+        }
+    if (last < first)
+        return;
+    const int x1 = trackHeaderWidth + getXFromTime(selection.time.getStart());
+    const int x2 = trackHeaderWidth + getXFromTime(selection.time.getEnd());
+    const int y = getTrackHeaderBounds(first).getY();
+    const int bottom = getTrackHeaderBounds(last).getBottom();
+    const juce::Rectangle<int> selected(x1, y, juce::jmax(1, x2 - x1), bottom - y);
+    g.setColour(EmberColours::ember.withAlpha(0.10f));
+    g.fillRect(selected);
+    g.setColour(EmberColours::ember.withAlpha(0.76f));
+    g.drawRect(selected, 1);
+}
+
+void TimelineComponent::drawMarquee(juce::Graphics& g)
+{
+    if ((dragMode != DragMode::marquee && dragMode != DragMode::zoomMarquee)
+        || marqueeBounds.isEmpty())
+        return;
+    const auto colour = dragMode == DragMode::zoomMarquee ? EmberColours::sage : EmberColours::bone;
+    g.setColour(colour.withAlpha(0.08f));
+    g.fillRect(marqueeBounds);
+    g.setColour(colour.withAlpha(0.72f));
+    g.drawRect(marqueeBounds, 1);
+}
+
+void TimelineComponent::drawClipDragOverlay(juce::Graphics& g)
+{
+    if (dragMode != DragMode::move || !clipDragActive || clipDragOrigins.empty())
+        return;
+    auto* edit = editHolder.getEdit();
+    if (edit == nullptr)
+        return;
+    const int dx = juce::roundToInt(clipDragDelta.inSeconds() * pixelsPerSecond);
+    const int dy = juce::roundToInt(clipDragTrackDelta * pixelsPerTrack);
+    for (const auto& origin : clipDragOrigins)
+        if (auto* clip = te::findClipForID(*edit, origin.clipID))
+        {
+            const auto ghost = getClipBounds(*clip, origin.trackIndex).translated(dx, dy).reduced(2);
+            g.setColour((clipDragValid ? EmberColours::ember : EmberColours::record).withAlpha(0.18f));
+            g.fillRoundedRectangle(ghost.toFloat(), 3.0f);
+            g.setColour((clipDragValid ? EmberColours::ember : EmberColours::record).withAlpha(0.92f));
+            g.drawRoundedRectangle(ghost.toFloat(), 3.0f, 2.0f);
+        }
+    if (clipDragCopy && clipDragValid)
+    {
+        const auto badge = juce::Rectangle<int>(trackHeaderWidth + 8, rulerHeight + 8, 58, 20);
+        g.setColour(EmberColours::ember);
+        g.fillRoundedRectangle(badge.toFloat(), 3.0f);
+        g.setColour(EmberColours::soot);
+        g.setFont(juce::Font(juce::FontOptions("IBM Plex Mono", 9.0f, juce::Font::bold)));
+        g.drawText("COPY", badge, juce::Justification::centred);
+    }
+}
+
+void TimelineComponent::drawInvalidDrawFeedback(juce::Graphics& g)
+{
+    if (!invalidDrawTrack.has_value())
+        return;
+    const int trackIndex = *invalidDrawTrack;
+    const auto tracks = editHolder.getAudioTracks();
+    if (!juce::isPositiveAndBelow(trackIndex, tracks.size()))
+        return;
+
+    const auto row = getTrackHeaderBounds(trackIndex);
+    const auto canvas = juce::Rectangle<int>(trackHeaderWidth, row.getY(),
+                                              juce::jmax(0, getWidth() - trackHeaderWidth),
+                                              row.getHeight());
+    g.setColour(EmberColours::record.withAlpha(0.12f));
+    g.fillRect(canvas);
+    g.setColour(EmberColours::record.withAlpha(0.92f));
+    g.drawRect(canvas.reduced(1), 2);
+    g.setFont(juce::Font(juce::FontOptions("IBM Plex Mono", 10.0f, juce::Font::bold)));
+    g.drawText("AUDIO / INSTRUMENT / MIDI TRACK REQUIRED", canvas.reduced(12, 0),
+               juce::Justification::centredLeft);
+}
+
+void TimelineComponent::setActiveTool(int toolIndex)
+{
+    if (!juce::isPositiveAndBelow(toolIndex, 10))
+        return;
+    activeTool = static_cast<ProjectTool>(toolIndex);
+    invalidDrawTrack.reset();
+    if (onContextMessage)
+    {
+        static const std::array<juce::String, 10> hints {
+            "Object: select, move, trim, double-click to create a Part",
+            "Range: drag across time and tracks to select content",
+            "Split: click an Event or Part; Alt repeats the split",
+            "Glue: click to join the next Part; Alt joins following Parts",
+            "Erase: click to remove; Alt removes following Events",
+            "Zoom: click or drag a rectangle; Alt-click zooms out",
+            "Mute: click or drag across Events and Parts",
+            "Draw: drag an Audio, Instrument or MIDI track to create a Part",
+            "Play: click to audition from the pointer",
+            "Color: click an Event or Part to apply its track color"
+        };
+        onContextMessage(hints[static_cast<size_t>(toolIndex)]);
+    }
+    repaint();
+}
+
 void TimelineComponent::selectToolAt(int x)
 {
-    for (int index = 0; index < 5; ++index)
+    for (int index = 0; index < 10; ++index)
     {
         const auto bounds = getToolButtonBounds(index);
         if (x >= bounds.getX() && x < bounds.getRight())
         {
-            activeTool = static_cast<Tool>(index);
-            repaint(0, 0, trackHeaderWidth, rulerHeight);
+            setActiveTool(index);
             return;
         }
     }

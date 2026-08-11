@@ -2,6 +2,7 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "AudioEditorComponent.h"
+#include "AudioPartEditorComponent.h"
 #include "MixerComponent.h"
 #include "PianoRollComponent.h"
 
@@ -30,6 +31,7 @@ private:
     EditHolder& editHolder;
     PianoRollComponent pianoRoll;
     AudioEditorComponent audioEditor;
+    AudioPartEditorComponent audioPartEditor;
     MixerComponent mixer;
     juce::TextButton editorTab { "Editor" };
     juce::TextButton mixerTab { "MixConsole" };

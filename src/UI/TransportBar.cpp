@@ -60,6 +60,7 @@ TransportBar::TransportBar(EditHolder& eh, juce::ApplicationCommandManager& mana
     undoButton.addListener(this);
     redoButton.addListener(this);
     metronomeButton.addListener(this);
+    punchButton.addListener(this);
     inspectorButton.addListener(this);
     editorButton.addListener(this);
     browserButton.addListener(this);
@@ -86,6 +87,7 @@ TransportBar::TransportBar(EditHolder& eh, juce::ApplicationCommandManager& mana
     addAndMakeVisible(undoButton);
     addAndMakeVisible(redoButton);
     addAndMakeVisible(metronomeButton);
+    addAndMakeVisible(punchButton);
     addAndMakeVisible(inspectorButton);
     addAndMakeVisible(editorButton);
     addAndMakeVisible(browserButton);
@@ -94,6 +96,8 @@ TransportBar::TransportBar(EditHolder& eh, juce::ApplicationCommandManager& mana
     addAndMakeVisible(snapMenuButton);
     addAndMakeVisible(timeFormat);
     addAndMakeVisible(positionLabel);
+    addAndMakeVisible(leftLocatorLabel);
+    addAndMakeVisible(rightLocatorLabel);
     addAndMakeVisible(tempoLabel);
     addAndMakeVisible(tempoSlider);
 
@@ -103,6 +107,12 @@ TransportBar::TransportBar(EditHolder& eh, juce::ApplicationCommandManager& mana
     positionLabel.setJustificationType(juce::Justification::centred);
     positionLabel.setFont(juce::Font(juce::FontOptions(16.0f)));
     positionLabel.setTooltip("Playhead position");
+    for (auto* label : { &leftLocatorLabel, &rightLocatorLabel })
+    {
+        label->setJustificationType(juce::Justification::centred);
+        label->setFont(juce::Font(juce::FontOptions("IBM Plex Mono", 9.0f, juce::Font::plain)));
+        label->setColour(juce::Label::textColourId, EmberColours::mutedBone);
+    }
 
     timeFormat.addItem("Bars + Beats", 1);
     timeFormat.addItem("Minutes + Seconds", 2);
@@ -126,6 +136,7 @@ TransportBar::TransportBar(EditHolder& eh, juce::ApplicationCommandManager& mana
     stopButton.setTooltip("Stop (Num 0)");
     recordButton.setTooltip("Record (Num *)");
     loopButton.setTooltip("Toggle loop playback");
+    punchButton.setTooltip("Punch recording between the left and right locators");
     inspectorButton.setTooltip("Show or hide Inspector");
     editorButton.setTooltip("Open lower Editor (F7)");
     browserButton.setTooltip("Show or hide Browser (F8)");
@@ -152,6 +163,7 @@ TransportBar::~TransportBar()
     undoButton.removeListener(this);
     redoButton.removeListener(this);
     metronomeButton.removeListener(this);
+    punchButton.removeListener(this);
     inspectorButton.removeListener(this);
     editorButton.removeListener(this);
     browserButton.removeListener(this);
@@ -187,6 +199,9 @@ void TransportBar::resized()
     timeFormat.setVisible(!compact);
     inspectorButton.setVisible(!compact);
     browserButton.setVisible(!compact);
+    leftLocatorLabel.setVisible(!compact);
+    rightLocatorLabel.setVisible(!compact);
+    punchButton.setVisible(!compact);
     auto area = getLocalBounds().reduced(6, 8);
     const auto buttonWidth = 48;
     const auto buttonHeight = 30;
@@ -213,6 +228,11 @@ void TransportBar::resized()
     tempoSlider.setBounds(area.removeFromLeft(120).removeFromTop(buttonHeight));
     area.removeFromLeft(spacing);
     metronomeButton.setBounds(area.removeFromLeft(58).removeFromTop(buttonHeight));
+    if (!compact)
+    {
+        area.removeFromLeft(spacing);
+        punchButton.setBounds(area.removeFromLeft(62).removeFromTop(buttonHeight));
+    }
     area.removeFromLeft(spacing);
     snapButton.setBounds(area.removeFromLeft(32).removeFromTop(buttonHeight));
     area.removeFromLeft(spacing);
@@ -228,6 +248,12 @@ void TransportBar::resized()
     mixerButton.setBounds(zones.removeFromLeft(72).reduced(2, 0));
     if (!compact)
         timeFormat.setBounds(area.removeFromRight(116).removeFromTop(buttonHeight));
+    if (!compact)
+    {
+        auto locators = area.removeFromLeft(132);
+        leftLocatorLabel.setBounds(locators.removeFromTop(15));
+        rightLocatorLabel.setBounds(locators);
+    }
     positionLabel.setBounds(area.reduced(8, 0));
 }
 
@@ -247,6 +273,8 @@ void TransportBar::buttonClicked(juce::Button* button)
         invoke(EmberCommand::redo);
     else if (button == &metronomeButton)
         editHolder.setMetronomeEnabled(metronomeButton.getToggleState());
+    else if (button == &punchButton)
+        editHolder.setPunchEnabled(punchButton.getToggleState());
     else if (button == &inspectorButton)
         invoke(EmberCommand::toggleInspector);
     else if (button == &editorButton)
@@ -270,6 +298,10 @@ void TransportBar::updateButtons()
     recordButton.setToggleState(editHolder.isRecording(), juce::dontSendNotification);
     loopButton.setToggleState(editHolder.isLooping(), juce::dontSendNotification);
     metronomeButton.setToggleState(editHolder.isMetronomeEnabled(), juce::dontSendNotification);
+    punchButton.setToggleState(editHolder.isPunchEnabled(), juce::dontSendNotification);
+    const auto locators = editHolder.getLoopRange();
+    leftLocatorLabel.setText("L  " + juce::String(locators.getStart().inSeconds(), 2), juce::dontSendNotification);
+    rightLocatorLabel.setText("R  " + juce::String(locators.getEnd().inSeconds(), 2), juce::dontSendNotification);
     tempoSlider.setValue(editHolder.getTempo(), juce::dontSendNotification);
 
     if (editHolder.isRecording())

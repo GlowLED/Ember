@@ -18,6 +18,7 @@ public:
 private:
     EditHolder& editHolder;
     juce::Label titleLabel;
+    juce::Label selectionLabel;
     juce::Label nameLabel;
     juce::Label typeLabel;
     juce::Label pluginsLabel;

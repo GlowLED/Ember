@@ -13,6 +13,32 @@ AudioEditorComponent::AudioEditorComponent(EditHolder& holder)
 
     for (auto* button : { &previousTake, &nextTake, &compButton, &splitButton, &useTakeButton })
         addAndMakeVisible(*button);
+    for (auto* button : { &rangeTool, &zoomTool, &playTool, &snapZeroCrossing })
+        addAndMakeVisible(*button);
+    rangeTool.setToggleState(true, juce::dontSendNotification);
+    rangeTool.onClick = [this]
+    {
+        activeTool = ProjectTool::range;
+        rangeTool.setToggleState(true, juce::dontSendNotification);
+        zoomTool.setToggleState(false, juce::dontSendNotification);
+        playTool.setToggleState(false, juce::dontSendNotification);
+    };
+    zoomTool.onClick = [this]
+    {
+        activeTool = ProjectTool::zoom;
+        rangeTool.setToggleState(false, juce::dontSendNotification);
+        zoomTool.setToggleState(true, juce::dontSendNotification);
+        playTool.setToggleState(false, juce::dontSendNotification);
+    };
+    playTool.onClick = [this]
+    {
+        activeTool = ProjectTool::play;
+        rangeTool.setToggleState(false, juce::dontSendNotification);
+        zoomTool.setToggleState(false, juce::dontSendNotification);
+        playTool.setToggleState(true, juce::dontSendNotification);
+    };
+    snapZeroCrossing.setClickingTogglesState(true);
+    snapZeroCrossing.setToggleState(true, juce::dontSendNotification);
 
     previousTake.onClick = [this] { editHolder.cycleSelectedTake(); };
     nextTake.onClick = [this] { editHolder.cycleSelectedTake(); };
@@ -47,7 +73,7 @@ void AudioEditorComponent::paint(juce::Graphics& g)
 {
     g.fillAll(EmberColours::graphite);
     auto* clip = dynamic_cast<te::WaveAudioClip*>(editHolder.getSelectedClip());
-    auto waveformArea = getLocalBounds().withTrimmedTop(44).reduced(12, 10);
+    auto waveformArea = getWaveformArea();
 
     if (clip == nullptr)
     {
@@ -65,8 +91,11 @@ void AudioEditorComponent::paint(juce::Graphics& g)
 
     if (thumbnail != nullptr && thumbnail->getTotalLength() > 0.0)
     {
-        thumbnail->drawChannels(g, waveformArea.reduced(6), 0.0,
-                                thumbnail->getTotalLength(), 1.0f);
+        const auto visible = 1.0 / horizontalZoom;
+        const auto sourceStart = horizontalOffset * thumbnail->getTotalLength();
+        const auto sourceEnd = juce::jmin(thumbnail->getTotalLength(),
+            sourceStart + visible * thumbnail->getTotalLength());
+        thumbnail->drawChannels(g, waveformArea.reduced(6), sourceStart, sourceEnd, 1.0f);
     }
     else
     {
@@ -81,6 +110,22 @@ void AudioEditorComponent::paint(juce::Graphics& g)
     g.drawLine(static_cast<float>(waveformArea.getRight() - fadeWidth), static_cast<float>(waveformArea.getY()),
                static_cast<float>(waveformArea.getRight()), static_cast<float>(waveformArea.getBottom()), 2.0f);
 
+    if (!sampleRange.isEmpty())
+    {
+        const double visible = 1.0 / horizontalZoom;
+        const int x1 = waveformArea.getX() + juce::roundToInt(
+            (sampleRange.getStart() - horizontalOffset) / visible * waveformArea.getWidth());
+        const int x2 = waveformArea.getX() + juce::roundToInt(
+            (sampleRange.getEnd() - horizontalOffset) / visible * waveformArea.getWidth());
+        auto selected = juce::Rectangle<int>::leftTopRightBottom(x1, waveformArea.getY(), x2,
+                                                                  waveformArea.getBottom())
+                            .getIntersection(waveformArea);
+        g.setColour(EmberColours::ember.withAlpha(0.14f));
+        g.fillRect(selected);
+        g.setColour(EmberColours::ember.withAlpha(0.85f));
+        g.drawRect(selected, 1);
+    }
+
     g.setColour(EmberColours::mutedBone);
     g.setFont(juce::Font(juce::FontOptions("IBM Plex Mono", 10.0f, juce::Font::plain)));
     const auto takeText = "TAKE " + juce::String(clip->getCurrentTake() + 1)
@@ -90,15 +135,88 @@ void AudioEditorComponent::paint(juce::Graphics& g)
 
 void AudioEditorComponent::resized()
 {
-    auto controls = getLocalBounds().removeFromTop(44).reduced(8, 7);
-    gainLabel.setBounds(controls.removeFromLeft(68));
-    gainSlider.setBounds(controls.removeFromLeft(155));
-    controls.removeFromLeft(8);
+    auto header = getLocalBounds().removeFromTop(74).reduced(8, 5);
+    auto tools = header.removeFromTop(28);
+    for (auto* button : { &rangeTool, &zoomTool, &playTool, &snapZeroCrossing })
+        button->setBounds(tools.removeFromLeft(button == &snapZeroCrossing ? 84 : 62).reduced(1, 0));
+    tools.removeFromLeft(8);
+    gainLabel.setBounds(tools.removeFromLeft(68));
+    gainSlider.setBounds(tools.removeFromLeft(155));
+    auto controls = header.reduced(0, 2);
     for (auto* button : { &previousTake, &nextTake, &compButton, &splitButton, &useTakeButton })
     {
         const auto width = juce::jmax(84, button->getBestWidthForHeight(28));
         button->setBounds(controls.removeFromLeft(width).reduced(2, 0));
     }
+}
+
+juce::Rectangle<int> AudioEditorComponent::getWaveformArea() const
+{
+    return getLocalBounds().withTrimmedTop(74).reduced(12, 10);
+}
+
+double AudioEditorComponent::normalisedTimeAt(int x) const
+{
+    const auto area = getWaveformArea();
+    const auto visible = 1.0 / horizontalZoom;
+    return juce::jlimit(0.0, 1.0, horizontalOffset
+        + static_cast<double>(x - area.getX()) / juce::jmax(1, area.getWidth()) * visible);
+}
+
+void AudioEditorComponent::mouseDown(const juce::MouseEvent& event)
+{
+    auto* clip = dynamic_cast<te::WaveAudioClip*>(editHolder.getSelectedClip());
+    if (clip == nullptr || !getWaveformArea().contains(event.getPosition()))
+        return;
+    const auto normalised = normalisedTimeAt(event.x);
+    if (activeTool == ProjectTool::range)
+    {
+        draggingRange = true;
+        rangeAnchor = normalised;
+        if (!event.mods.isShiftDown())
+            sampleRange = { normalised, normalised };
+    }
+    else if (activeTool == ProjectTool::zoom)
+    {
+        horizontalZoom = juce::jlimit(1.0, 64.0,
+            horizontalZoom * (event.mods.isAltDown() ? 0.72 : 1.38));
+        horizontalOffset = juce::jlimit(0.0, 1.0 - 1.0 / horizontalZoom,
+                                        normalised - 0.5 / horizontalZoom);
+    }
+    else if (activeTool == ProjectTool::play)
+    {
+        const auto start = clip->getPosition().getStart()
+            + clip->getPosition().getLength() * normalised;
+        editHolder.startAudition({ start, clip->getPosition().getEnd() });
+    }
+    repaint();
+}
+
+void AudioEditorComponent::mouseDrag(const juce::MouseEvent& event)
+{
+    if (!draggingRange)
+        return;
+    const auto current = normalisedTimeAt(event.x);
+    sampleRange = { juce::jmin(rangeAnchor, current), juce::jmax(rangeAnchor, current) };
+    repaint();
+}
+
+void AudioEditorComponent::mouseUp(const juce::MouseEvent&)
+{
+    draggingRange = false;
+}
+
+void AudioEditorComponent::mouseWheelMove(const juce::MouseEvent& event,
+                                          const juce::MouseWheelDetails& wheel)
+{
+    if (!getWaveformArea().contains(event.getPosition()))
+        return;
+    const auto anchor = normalisedTimeAt(event.x);
+    horizontalZoom = juce::jlimit(1.0, 64.0,
+        horizontalZoom * (wheel.deltaY > 0.0f ? 1.15 : 1.0 / 1.15));
+    horizontalOffset = juce::jlimit(0.0, 1.0 - 1.0 / horizontalZoom,
+                                    anchor - 0.5 / horizontalZoom);
+    repaint();
 }
 
 void AudioEditorComponent::updateForSelection()
@@ -112,6 +230,7 @@ void AudioEditorComponent::updateForSelection()
     if (clip == nullptr)
     {
         loadedClipID = {};
+        sampleRange = {};
         thumbnail->clear();
         repaint();
         return;

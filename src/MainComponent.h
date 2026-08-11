@@ -96,6 +96,7 @@ private:
 
     std::vector<juce::PluginDescription> pluginMenuItems;
     std::unique_ptr<juce::PropertiesFile> settings;
+    ToolPreferences toolPreferences;
 
     void loadWorkspaceLayout();
     void saveWorkspaceLayout();
@@ -106,6 +107,9 @@ private:
     void setLowerMaximised(bool);
     void showAudioSettings();
     void showPluginManager();
+    void showKeyCommands();
+    void loadKeyMappings();
+    void saveKeyMappings();
     void openProject();
     void importMidi();
     void exportMidi();

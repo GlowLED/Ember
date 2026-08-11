@@ -86,8 +86,19 @@ MainComponent::MainComponent(juce::DocumentWindow* ownerWindow)
     options.filenameSuffix = "settings";
     options.folderName = "Ember";
     settings = std::make_unique<juce::PropertiesFile>(options);
+    toolPreferences.showToolboxOnRightClick = settings->getBoolValue("showToolboxOnRightClick", true);
+    timelineComponent.setToolPreferences(toolPreferences);
     loadWorkspaceLayout();
     timelineComponent.onTrackHeaderWidthChanged = [this](int) { saveWorkspaceLayout(); };
+    timelineComponent.onOpenEditor = [this]
+    {
+        lowerZone.showTab(LowerZoneComponent::Tab::editor);
+        setLowerVisible(true);
+    };
+    timelineComponent.onContextMessage = [this](juce::String message)
+    {
+        statusBar.setContextMessage(std::move(message));
+    };
 
     setLookAndFeel(&emberLookAndFeel);
     addAndMakeVisible(titleBar);
@@ -109,6 +120,7 @@ MainComponent::MainComponent(juce::DocumentWindow* ownerWindow)
         lowerZone.setMaximised(true);
 
     commandManager.registerAllCommandsForTarget(this);
+    loadKeyMappings();
     commandManager.setFirstCommandTarget(this);
     addKeyListener(commandManager.getKeyMappings());
     editHolder.addListener(this);
@@ -118,6 +130,7 @@ MainComponent::MainComponent(juce::DocumentWindow* ownerWindow)
 
 MainComponent::~MainComponent()
 {
+    saveKeyMappings();
     saveWorkspaceLayout();
     editHolder.removeListener(this);
     removeKeyListener(commandManager.getKeyMappings());
@@ -343,9 +356,18 @@ juce::PopupMenu MainComponent::getMenuForIndex(int index, const juce::String&)
         menu.addCommandItem(&commandManager, EmberCommand::undo);
         menu.addCommandItem(&commandManager, EmberCommand::redo);
         menu.addSeparator();
+        menu.addCommandItem(&commandManager, EmberCommand::cutSelection);
+        menu.addCommandItem(&commandManager, EmberCommand::copySelection);
+        menu.addCommandItem(&commandManager, EmberCommand::pasteSelection);
+        menu.addCommandItem(&commandManager, EmberCommand::selectAll);
+        menu.addSeparator();
         menu.addCommandItem(&commandManager, EmberCommand::duplicateClip);
         menu.addCommandItem(&commandManager, EmberCommand::splitClip);
         menu.addCommandItem(&commandManager, EmberCommand::deleteSelection);
+        menu.addSeparator();
+        menu.addItem(102, "Key Commands…");
+        menu.addItem(103, "Show Toolbox on Right-Click", true,
+                     toolPreferences.showToolboxOnRightClick);
     }
     else if (index == 2)
     {
@@ -353,13 +375,15 @@ juce::PopupMenu MainComponent::getMenuForIndex(int index, const juce::String&)
         menu.addCommandItem(&commandManager, EmberCommand::stop);
         menu.addCommandItem(&commandManager, EmberCommand::record);
         menu.addCommandItem(&commandManager, EmberCommand::toggleLoop);
+        menu.addCommandItem(&commandManager, EmberCommand::toggleMetronome);
     }
     else if (index == 3)
     {
         menu.addItem(200, "Add Audio Track");
         menu.addItem(201, "Add Instrument Track");
-        menu.addItem(202, "Add Bus");
-        menu.addItem(203, "Add Return");
+        menu.addItem(202, "Add MIDI Track");
+        menu.addItem(203, "Add Group Track");
+        menu.addItem(204, "Add FX Channel Track");
     }
     else if (index == 4)
     {
@@ -391,7 +415,15 @@ void MainComponent::menuItemSelected(int item, int)
 {
     if (item == 100) importMidi();
     else if (item == 101) exportMidi();
-    else if (item >= 200 && item <= 203)
+    else if (item == 102) showKeyCommands();
+    else if (item == 103)
+    {
+        toolPreferences.showToolboxOnRightClick = !toolPreferences.showToolboxOnRightClick;
+        timelineComponent.setToolPreferences(toolPreferences);
+        settings->setValue("showToolboxOnRightClick", toolPreferences.showToolboxOnRightClick);
+        settings->saveIfNeeded();
+    }
+    else if (item >= 200 && item <= 204)
         editHolder.addTypedTrack(static_cast<TrackRole>(item - 200));
     else if (item >= 1000)
     {
@@ -406,8 +438,16 @@ void MainComponent::getAllCommands(juce::Array<juce::CommandID>& commands)
     commands.addArray({ EmberCommand::newProject, EmberCommand::openProject, EmberCommand::saveProject,
                         EmberCommand::saveProjectAs, EmberCommand::undo, EmberCommand::redo,
                         EmberCommand::playPause, EmberCommand::stop, EmberCommand::record,
-                        EmberCommand::toggleLoop, EmberCommand::deleteSelection,
+                        EmberCommand::toggleLoop, EmberCommand::toggleMetronome,
+                        EmberCommand::cutSelection,
+                        EmberCommand::copySelection, EmberCommand::pasteSelection,
+                        EmberCommand::selectAll, EmberCommand::deleteSelection,
                         EmberCommand::splitClip, EmberCommand::duplicateClip,
+                        EmberCommand::toolObject, EmberCommand::toolRange, EmberCommand::toolSplit,
+                        EmberCommand::toolGlue, EmberCommand::toolErase, EmberCommand::toolZoom,
+                        EmberCommand::toolMute, EmberCommand::toolDraw, EmberCommand::toolPlay,
+                        EmberCommand::toolColour, EmberCommand::previousTool, EmberCommand::nextTool,
+                        EmberCommand::zoomIn, EmberCommand::zoomOut,
                         EmberCommand::showProject, EmberCommand::showEditor, EmberCommand::showBrowser,
                         EmberCommand::showMixer, EmberCommand::toggleInspector, EmberCommand::toggleLowerZone,
                         EmberCommand::maximiseFocusedZone, EmberCommand::exportAudio,
@@ -429,15 +469,34 @@ void MainComponent::getCommandInfo(juce::CommandID command, juce::ApplicationCom
         case EmberCommand::playPause: info.setInfo("Play / Pause", "Start or pause playback", "Transport", 0); info.addDefaultKeypress(juce::KeyPress::spaceKey, 0); break;
         case EmberCommand::stop: info.setInfo("Stop", "Stop playback and return to the previous position", "Transport", 0); info.addDefaultKeypress(juce::KeyPress::numberPad0, 0); break;
         case EmberCommand::record: info.setInfo("Record", "Start recording armed tracks", "Transport", 0); info.addDefaultKeypress(juce::KeyPress::numberPadMultiply, 0); break;
-        case EmberCommand::toggleLoop: info.setInfo("Loop", "Toggle cycle playback", "Transport", 0); info.addDefaultKeypress('l', commandKey); break;
+        case EmberCommand::toggleLoop: info.setInfo("Cycle", "Toggle cycle playback", "Transport", 0); info.addDefaultKeypress(juce::KeyPress::numberPadDivide, 0); break;
+        case EmberCommand::toggleMetronome: info.setInfo("Metronome", "Toggle the metronome click", "Transport", 0); info.addDefaultKeypress('c', 0); break;
         case EmberCommand::toggleSnap: info.setInfo("Snap", "Toggle timeline snapping", "Transport", 0); info.addDefaultKeypress('j', 0); break;
+        case EmberCommand::cutSelection: info.setInfo("Cut", "Cut selected clips", "Edit", 0); info.addDefaultKeypress('x', commandKey); break;
+        case EmberCommand::copySelection: info.setInfo("Copy", "Copy selected clips", "Edit", 0); info.addDefaultKeypress('c', commandKey); break;
+        case EmberCommand::pasteSelection: info.setInfo("Paste", "Paste clips at the playhead", "Edit", 0); info.addDefaultKeypress('v', commandKey); break;
+        case EmberCommand::selectAll: info.setInfo("Select All Clips", "Select every clip in the Project", "Edit", 0); info.addDefaultKeypress('a', commandKey); break;
         case EmberCommand::deleteSelection: info.setInfo("Delete", "Delete the selected clip or track", "Edit", 0); info.addDefaultKeypress(juce::KeyPress::deleteKey, 0); break;
-        case EmberCommand::splitClip: info.setInfo("Split at Playhead", "Split the selected clip", "Edit", 0); info.addDefaultKeypress('b', commandKey); break;
-        case EmberCommand::duplicateClip: info.setInfo("Duplicate", "Duplicate the selected clip", "Edit", 0); info.addDefaultKeypress('d', commandKey); break;
+        case EmberCommand::splitClip: info.setInfo("Split at Playhead", "Split selected clips", "Edit", 0); info.addDefaultKeypress('b', commandKey); break;
+        case EmberCommand::duplicateClip: info.setInfo("Duplicate", "Duplicate selected clips or tracks", "Edit", 0); info.addDefaultKeypress('d', commandKey); break;
+        case EmberCommand::toolObject: info.setInfo("Object Selection Tool", "Select and edit Events and Parts", "Tools", 0); info.addDefaultKeypress('1', 0); break;
+        case EmberCommand::toolRange: info.setInfo("Range Selection Tool", "Select content across time and tracks", "Tools", 0); info.addDefaultKeypress('2', 0); break;
+        case EmberCommand::toolSplit: info.setInfo("Split Tool", "Split Events and Parts", "Tools", 0); info.addDefaultKeypress('3', 0); break;
+        case EmberCommand::toolGlue: info.setInfo("Glue Tool", "Join adjacent Events or Parts", "Tools", 0); info.addDefaultKeypress('4', 0); break;
+        case EmberCommand::toolErase: info.setInfo("Erase Tool", "Remove Events or Parts", "Tools", 0); info.addDefaultKeypress('5', 0); break;
+        case EmberCommand::toolZoom: info.setInfo("Zoom Tool", "Zoom the Project display", "Tools", 0); info.addDefaultKeypress('6', 0); break;
+        case EmberCommand::toolMute: info.setInfo("Mute Tool", "Mute or unmute Events and Parts", "Tools", 0); info.addDefaultKeypress('7', 0); break;
+        case EmberCommand::toolDraw: info.setInfo("Draw Tool", "Draw Audio or MIDI Parts", "Tools", 0); info.addDefaultKeypress('8', 0); break;
+        case EmberCommand::toolPlay: info.setInfo("Play Tool", "Audition from the pointer", "Tools", 0); info.addDefaultKeypress('9', 0); break;
+        case EmberCommand::toolColour: info.setInfo("Color Tool", "Apply track color to Events and Parts", "Tools", 0); break;
+        case EmberCommand::previousTool: info.setInfo("Previous Tool", "Select the previous Project tool", "Tools", 0); info.addDefaultKeypress(juce::KeyPress::F9Key, 0); break;
+        case EmberCommand::nextTool: info.setInfo("Next Tool", "Select the next Project tool", "Tools", 0); info.addDefaultKeypress(juce::KeyPress::F10Key, 0); break;
+        case EmberCommand::zoomIn: info.setInfo("Zoom In", "Increase Project horizontal zoom", "Zoom", 0); info.addDefaultKeypress('h', 0); break;
+        case EmberCommand::zoomOut: info.setInfo("Zoom Out", "Decrease Project horizontal zoom", "Zoom", 0); info.addDefaultKeypress('g', 0); break;
         case EmberCommand::showProject: info.setInfo("Project", "Focus the Project timeline", "View", 0); info.addDefaultKeypress(juce::KeyPress::F5Key, 0); break;
         case EmberCommand::showEditor: info.setInfo("Editor", "Open the contextual lower editor", "View", 0); info.addDefaultKeypress(juce::KeyPress::F7Key, 0); break;
         case EmberCommand::showBrowser: info.setInfo("Browser", "Show or hide the Browser", "View", 0); info.addDefaultKeypress(juce::KeyPress::F8Key, 0); break;
-        case EmberCommand::showMixer: info.setInfo("MixConsole", "Open the MixConsole", "View", 0); info.addDefaultKeypress(juce::KeyPress::F9Key, 0); info.addDefaultKeypress(juce::KeyPress::F3Key, 0); break;
+        case EmberCommand::showMixer: info.setInfo("MixConsole", "Open the MixConsole", "View", 0); info.addDefaultKeypress(juce::KeyPress::F3Key, 0); break;
         case EmberCommand::toggleInspector: info.setInfo("Inspector", "Show or hide the Inspector", "View", 0); break;
         case EmberCommand::toggleLowerZone: info.setInfo("Lower Zone", "Show or hide the lower zone", "View", 0); break;
         case EmberCommand::maximiseFocusedZone: info.setInfo("Maximise Current Zone", "Maximise or restore the lower zone", "View", 0); info.addDefaultKeypress(juce::KeyPress::spaceKey, commandKey); break;
@@ -462,12 +521,60 @@ bool MainComponent::perform(const InvocationInfo& invocation)
         case EmberCommand::stop: editHolder.stop(); return true;
         case EmberCommand::record: editHolder.record(); return true;
         case EmberCommand::toggleLoop: editHolder.toggleLoop(); return true;
+        case EmberCommand::toggleMetronome: editHolder.setMetronomeEnabled(!editHolder.isMetronomeEnabled()); return true;
         case EmberCommand::toggleSnap: editHolder.toggleTimelineSnap(); return true;
+        case EmberCommand::cutSelection: return editHolder.getSelectionRange().isValid()
+            ? editHolder.cutSelectionRange() : editHolder.cutSelectedClips();
+        case EmberCommand::copySelection: return editHolder.getSelectionRange().isValid()
+            ? editHolder.copySelectionRange() : editHolder.copySelectedClips();
+        case EmberCommand::pasteSelection: return editHolder.pasteClipsAt(editHolder.getPosition());
+        case EmberCommand::selectAll: return editHolder.selectAllClips();
         case EmberCommand::deleteSelection:
-            if (!editHolder.deleteSelectedClip()) editHolder.deleteSelectedTrack();
-            return true;
-        case EmberCommand::splitClip: editHolder.splitSelectedClip(editHolder.getPosition()); return true;
-        case EmberCommand::duplicateClip: editHolder.duplicateSelectedClip(); return true;
+        {
+            if (editHolder.getSelectionRange().isValid())
+                return editHolder.deleteSelectionRange();
+            if (!editHolder.getSelectedClipIDs().isEmpty()
+                || editHolder.getSelectedClipID().isValid())
+                return editHolder.deleteSelectedClips();
+
+            auto trackIDs = editHolder.getSelectedTrackIDs();
+            if (trackIDs.isEmpty() && editHolder.getSelectedTrackID().isValid())
+                trackIDs.add(editHolder.getSelectedTrackID());
+            bool nonEmpty = false;
+            if (auto* edit = editHolder.getEdit())
+                for (auto id : trackIDs)
+                    if (auto* track = dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, id)))
+                        nonEmpty = nonEmpty || !track->getClips().isEmpty();
+            if (nonEmpty && !juce::AlertWindow::showOkCancelBox(juce::AlertWindow::WarningIcon,
+                    "Delete Track", "The selected track set contains clips. Delete it and all of its contents?",
+                    "Delete", "Cancel", this))
+                return true;
+            return editHolder.deleteSelectedTracks();
+        }
+        case EmberCommand::splitClip: return editHolder.splitSelectedClips(editHolder.getPosition());
+        case EmberCommand::duplicateClip:
+            if (editHolder.getSelectionRange().isValid())
+                return editHolder.duplicateSelectionRange();
+            return !editHolder.getSelectedClipIDs().isEmpty()
+                ? editHolder.duplicateSelectedClips() : editHolder.duplicateSelectedTracks();
+        case EmberCommand::toolObject: timelineComponent.setActiveTool(0); return true;
+        case EmberCommand::toolRange: timelineComponent.setActiveTool(1); return true;
+        case EmberCommand::toolSplit: timelineComponent.setActiveTool(2); return true;
+        case EmberCommand::toolGlue: timelineComponent.setActiveTool(3); return true;
+        case EmberCommand::toolErase: timelineComponent.setActiveTool(4); return true;
+        case EmberCommand::toolZoom: timelineComponent.setActiveTool(5); return true;
+        case EmberCommand::toolMute: timelineComponent.setActiveTool(6); return true;
+        case EmberCommand::toolDraw: timelineComponent.setActiveTool(7); return true;
+        case EmberCommand::toolPlay: timelineComponent.setActiveTool(8); return true;
+        case EmberCommand::toolColour: timelineComponent.setActiveTool(9); return true;
+        case EmberCommand::previousTool: timelineComponent.setActiveTool(
+            juce::jmax(0, static_cast<int>(timelineComponent.getActiveTool()) - 1)); return true;
+        case EmberCommand::nextTool: timelineComponent.setActiveTool(
+            juce::jmin(9, static_cast<int>(timelineComponent.getActiveTool()) + 1)); return true;
+        case EmberCommand::zoomIn: timelineComponent.setHorizontalZoom(
+            timelineComponent.getHorizontalZoom() * 1.25); return true;
+        case EmberCommand::zoomOut: timelineComponent.setHorizontalZoom(
+            timelineComponent.getHorizontalZoom() / 1.25); return true;
         case EmberCommand::showProject: setLowerMaximised(false); timelineComponent.grabKeyboardFocus(); return true;
         case EmberCommand::showEditor: lowerZone.showTab(LowerZoneComponent::Tab::editor); setLowerVisible(true); return true;
         case EmberCommand::showBrowser: setRightVisible(!rightVisible); return true;
@@ -526,6 +633,45 @@ void MainComponent::exportMidi()
             if (selected.getResult() != juce::File{})
                 editHolder.exportSelectedMidiFile(selected.getResult());
         });
+}
+
+void MainComponent::loadKeyMappings()
+{
+    auto* mappings = commandManager.getKeyMappings();
+    if (mappings == nullptr || settings == nullptr)
+        return;
+    mappings->resetToDefaultMappings();
+    const auto xmlText = settings->getValue("keyCommands");
+    if (xmlText.isNotEmpty())
+        if (auto xml = juce::parseXML(xmlText))
+            mappings->restoreFromXml(*xml);
+}
+
+void MainComponent::saveKeyMappings()
+{
+    auto* mappings = commandManager.getKeyMappings();
+    if (mappings == nullptr || settings == nullptr)
+        return;
+    if (auto xml = mappings->createXml(true))
+        settings->setValue("keyCommands", xml->toString());
+    settings->saveIfNeeded();
+}
+
+void MainComponent::showKeyCommands()
+{
+    auto* mappings = commandManager.getKeyMappings();
+    if (mappings == nullptr)
+        return;
+    auto editor = std::make_unique<juce::KeyMappingEditorComponent>(*mappings, true);
+    editor->setSize(720, 560);
+    juce::DialogWindow::LaunchOptions options;
+    options.dialogTitle = "Ember — Key Commands";
+    options.dialogBackgroundColour = EmberColours::graphite;
+    options.content.setOwned(editor.release());
+    options.escapeKeyTriggersCloseButton = true;
+    options.useNativeTitleBar = true;
+    options.resizable = true;
+    options.launchAsync();
 }
 
 void MainComponent::showAudioSettings()

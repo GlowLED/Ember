@@ -3,7 +3,10 @@
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <tracktion_engine/tracktion_engine.h>
 #include <optional>
+#include <set>
+#include <vector>
 #include "../Engine/EditHolder.h"
+#include "TrackComponent.h"
 
 class TimelineComponent : public juce::Component,
                           public juce::Timer,
@@ -16,6 +19,7 @@ public:
     ~TimelineComponent() override;
 
     void paint(juce::Graphics& g) override;
+    void paintOverChildren(juce::Graphics& g) override;
     void resized() override;
     void mouseDown(const juce::MouseEvent& event) override;
     void mouseDrag(const juce::MouseEvent& event) override;
@@ -40,6 +44,11 @@ public:
     int getTrackHeaderWidth() const { return trackHeaderWidth; }
 
     std::function<void(int)> onTrackHeaderWidthChanged;
+    std::function<void()> onOpenEditor;
+    std::function<void(juce::String)> onContextMessage;
+    void setActiveTool(int toolIndex);
+    ProjectTool getActiveTool() const { return activeTool; }
+    void setToolPreferences(ToolPreferences preferences) { toolPreferences = preferences; }
 
 private:
     class TrackHeaderResizeBar : public juce::Component
@@ -71,9 +80,9 @@ private:
     double pixelsPerSecond = 100.0;
     double pixelsPerTrack = 60.0;
     int trackHeaderWidth = 176;
-    int rulerHeight = 30;
-    enum class Tool { select, range, draw, split, mute };
-    enum class DragMode { none, move, trimStart, trimEnd, fadeIn, fadeOut, range, rulerSeek };
+    int rulerHeight = 84;
+    enum class DragMode { none, move, trimStart, trimEnd, fadeIn, fadeOut, range, rangeMove, rulerSeek,
+                          marquee, mutePaint, drawPart, zoomMarquee };
     enum class SnapOperation { move, trim, fade, split, draw, range, drop };
     enum class SnapSource { none, grid, events, cursor };
     struct SnapResult
@@ -97,12 +106,40 @@ private:
         int grabOffsetY = 0;
         bool active = false;
     };
-    Tool activeTool = Tool::select;
+    struct ClipDragOrigin
+    {
+        te::EditItemID clipID;
+        int trackIndex = -1;
+        tracktion::TimePosition start;
+    };
+    ProjectTool activeTool = ProjectTool::object;
+    ToolPreferences toolPreferences;
     DragMode dragMode = DragMode::none;
     TrackDragState trackDrag;
+    std::vector<ClipDragOrigin> clipDragOrigins;
+    tracktion::TimeDuration clipDragDelta;
+    int clipDragTrackDelta = 0;
+    bool clipDragValid = true;
+    bool clipDragCopy = false;
+    bool clipDragSharedCopy = false;
+    bool clipDragActive = false;
+    bool mutePaintState = false;
+    std::set<uint64_t> mutePaintVisited;
+    std::optional<int> invalidDrawTrack;
+    juce::int64 invalidDrawFeedbackExpires = 0;
+    juce::Point<int> marqueeAnchor;
+    juce::Rectangle<int> marqueeBounds;
+    juce::Array<te::EditItemID> marqueeBaseSelection;
+    bool marqueeAdditive = false;
     double horizontalOffsetSeconds = 0.0;
     double verticalOffsetPixels = 0.0;
     tracktion::TimePosition rangeAnchor;
+    int rangeAnchorTrack = -1;
+    SelectionRange rangeDragOriginal;
+    tracktion::TimePosition rangeMoveAnchor;
+    int rangeMoveAnchorTrack = -1;
+    tracktion::TimePosition drawAnchor;
+    int drawTrackIndex = -1;
     tracktion::TimePosition dragAnchorTime;
     tracktion::TimeRange originalClipRange;
     tracktion::TimeDuration originalFadeIn;
@@ -111,6 +148,7 @@ private:
     juce::AudioFormatManager audioFormatManager;
     juce::AudioThumbnailCache thumbnailCache { 64 };
     std::map<uint64_t, std::unique_ptr<juce::AudioThumbnail>> thumbnails;
+    std::vector<std::unique_ptr<TrackComponent>> trackHeaders;
 
     tracktion::TimePosition getTimeFromX(int x) const;
     int getXFromTime(tracktion::TimePosition time) const;
@@ -131,6 +169,19 @@ private:
     int getTrackInsertionSlot(int y, int trackCount) const;
     void updateTrackDrag(int pointerY);
     void clearTrackDrag();
+    void rebuildTrackHeaders();
+    void layoutTrackHeaders();
+    void updateClipDrag(const juce::MouseEvent&);
+    void updateMarqueeSelection();
+    bool tryCreatePartAt(juce::Point<int>, std::optional<tracktion::TimePosition> dragEnd = std::nullopt);
+    tracktion::TimeRange getDefaultPartRange(tracktion::TimePosition) const;
+    void showContextMenu(const juce::MouseEvent&);
+    void showToolbox(juce::Point<int>);
+    void showTrackMenu(te::EditItemID, juce::Point<int>);
+    void showClipMenu(te::EditItemID, tracktion::TimePosition, juce::Point<int>);
+    void showCanvasMenu(tracktion::TimePosition, juce::Point<int>);
+    void renameTrack(te::EditItemID);
+    void chooseTrackColour(te::EditItemID);
 
     void drawTimeRuler(juce::Graphics& g, juce::Rectangle<int> bounds);
     void drawTimelineGrid(juce::Graphics& g, juce::Rectangle<int> bounds);
@@ -140,12 +191,16 @@ private:
     void drawPlayhead(juce::Graphics& g, juce::Rectangle<int> bounds);
     void drawSnapGuide(juce::Graphics& g, juce::Rectangle<int> bounds);
     void drawOverview(juce::Graphics& g);
+    void drawRangeSelection(juce::Graphics& g);
+    void drawMarquee(juce::Graphics& g);
+    void drawClipDragOverlay(juce::Graphics& g);
+    void drawInvalidDrawFeedback(juce::Graphics& g);
     void selectToolAt(int x);
     te::Clip* findClipAt(juce::Point<int> point) const;
     juce::Rectangle<int> getClipBounds(const te::Clip& clip, int trackIndex) const;
     juce::AudioThumbnail* getThumbnail(te::WaveAudioClip&);
     void changeListenerCallback(juce::ChangeBroadcaster*) override { repaint(); }
-    void editChanged() override { repaint(); }
+    void editChanged() override;
     void transportChanged() override { repaint(); }
     void selectionChanged() override { repaint(); }
     void timelineSettingsChanged() override { repaint(); }

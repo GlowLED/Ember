@@ -27,6 +27,8 @@ private:
     int topPitch = 84;
     int visibleNotes = 25;
     int controllerLaneHeight = 54;
+    int toolbarHeight = 30;
+    ProjectTool activeTool = ProjectTool::object;
     enum class NoteDragMode { none, move, resize };
     NoteDragMode noteDragMode = NoteDragMode::none;
     int selectedPitch = -1;
@@ -38,6 +40,7 @@ private:
     double beatFromX(int x) const;
     te::MidiNote* findNoteAt(juce::Point<int>) const;
     juce::Rectangle<int> getNoteBounds(const te::MidiNote&) const;
+    void drawToolbar(juce::Graphics&);
     void editChanged() override { repaint(); }
     void selectionChanged() override { repaint(); }
 };

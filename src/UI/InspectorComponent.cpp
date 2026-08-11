@@ -7,6 +7,8 @@ InspectorComponent::InspectorComponent(EditHolder& holder)
     titleLabel.setText("INSPECTOR", juce::dontSendNotification);
     titleLabel.setFont(juce::Font(juce::FontOptions("IBM Plex Mono", 12.0f, juce::Font::bold)));
     titleLabel.setColour(juce::Label::textColourId, EmberColours::ember);
+    selectionLabel.setColour(juce::Label::textColourId, EmberColours::mutedBone);
+    selectionLabel.setFont(juce::Font(juce::FontOptions("IBM Plex Mono", 9.0f, juce::Font::plain)));
     nameLabel.setEditable(true, true, false);
     nameLabel.setTooltip("Double-click to rename the selected track");
     nameLabel.onTextChange = [this]
@@ -65,7 +67,7 @@ InspectorComponent::InspectorComponent(EditHolder& holder)
     splitCompButton.onClick = [this] { editHolder.splitCompAtPlayhead(); };
     chooseCompTakeButton.onClick = [this] { editHolder.useNextTakeForCompAtPlayhead(); };
 
-    for (auto* child : { static_cast<juce::Component*>(&titleLabel), static_cast<juce::Component*>(&nameLabel),
+    for (auto* child : { static_cast<juce::Component*>(&titleLabel), static_cast<juce::Component*>(&selectionLabel), static_cast<juce::Component*>(&nameLabel),
                          static_cast<juce::Component*>(&typeLabel), static_cast<juce::Component*>(&pluginsLabel),
                          static_cast<juce::Component*>(&pluginBox), static_cast<juce::Component*>(&openPluginButton), static_cast<juce::Component*>(&removePluginButton),
                          static_cast<juce::Component*>(&reverbSendButton), static_cast<juce::Component*>(&midiLearnButton), static_cast<juce::Component*>(&muteButton),
@@ -112,7 +114,8 @@ void InspectorComponent::resized()
     scrollOffset = juce::jlimit(0, juce::jmax(0, contentHeight - getHeight()), scrollOffset);
     area.translate(0, -scrollOffset);
     titleLabel.setBounds(area.removeFromTop(24));
-    area.removeFromTop(6);
+    selectionLabel.setBounds(area.removeFromTop(18));
+    area.removeFromTop(4);
     nameLabel.setBounds(area.removeFromTop(28));
     typeLabel.setBounds(area.removeFromTop(22));
     area.removeFromTop(12);
@@ -172,6 +175,10 @@ void InspectorComponent::refresh()
 {
     const juce::ScopedValueSetter<bool> setter(refreshing, true);
     auto* track = editHolder.getSelectedTrack();
+    const int selectedCount = !editHolder.getSelectedClipIDs().isEmpty()
+        ? editHolder.getSelectedClipIDs().size() : editHolder.getSelectedTrackIDs().size();
+    selectionLabel.setText(selectedCount > 1 ? juce::String(selectedCount) + " ITEMS SELECTED"
+                                             : juce::String(), juce::dontSendNotification);
     nameLabel.setText(track != nullptr ? track->getName() : "No track selected", juce::dontSendNotification);
     juce::String roleName;
     if (track != nullptr)
@@ -180,8 +187,9 @@ void InspectorComponent::refresh()
         {
             case TrackRole::audio: roleName = "AUDIO"; break;
             case TrackRole::instrument: roleName = "INSTRUMENT"; break;
-            case TrackRole::bus: roleName = "BUS"; break;
-            case TrackRole::returnTrack: roleName = "RETURN"; break;
+            case TrackRole::midi: roleName = "MIDI"; break;
+            case TrackRole::group: roleName = "GROUP"; break;
+            case TrackRole::fxChannel: roleName = "FX CHANNEL"; break;
         }
     }
     typeLabel.setText(track != nullptr ? roleName + "  •  Track " + juce::String(editHolder.getAudioTracks().indexOf(track) + 1)

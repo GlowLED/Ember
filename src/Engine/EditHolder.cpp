@@ -12,6 +12,8 @@ namespace
     const juce::Identifier emberRoleProperty { "emberRole" };
     const juce::Identifier emberColourProperty { "emberColour" };
     const juce::Identifier emberTrackOrderProperty { "emberTrackOrder" };
+    const juce::Identifier emberClipColourProperty { "emberClipColour" };
+    const juce::Identifier emberSharedPartProperty { "emberSharedPart" };
 
     juce::String roleToString(TrackRole role)
     {
@@ -19,8 +21,9 @@ namespace
         {
             case TrackRole::audio:       return "audio";
             case TrackRole::instrument:  return "instrument";
-            case TrackRole::bus:         return "bus";
-            case TrackRole::returnTrack: return "return";
+            case TrackRole::midi:        return "midi";
+            case TrackRole::group:       return "group";
+            case TrackRole::fxChannel:   return "fx";
         }
         return "audio";
     }
@@ -28,8 +31,9 @@ namespace
     TrackRole roleFromString(const juce::String& value)
     {
         if (value == "instrument") return TrackRole::instrument;
-        if (value == "bus") return TrackRole::bus;
-        if (value == "return") return TrackRole::returnTrack;
+        if (value == "midi") return TrackRole::midi;
+        if (value == "bus" || value == "group") return TrackRole::group;
+        if (value == "return" || value == "fx") return TrackRole::fxChannel;
         return TrackRole::audio;
     }
 
@@ -114,6 +118,10 @@ void EditHolder::createNewEdit()
     currentFile = juce::File{};
     selectedTrackID = {};
     selectedClipID = {};
+    selectedTrackIDs.clear();
+    selectedClipIDs.clear();
+    selectionRange = {};
+    clipClipboard.clear();
     setupEdit();
 
     notifyEditChanged();
@@ -128,6 +136,10 @@ void EditHolder::loadEdit(const juce::File& file)
     currentFile = file;
     selectedTrackID = {};
     selectedClipID = {};
+    selectedTrackIDs.clear();
+    selectedClipIDs.clear();
+    selectionRange = {};
+    clipClipboard.clear();
     setupEdit();
     notifyEditChanged();
     notifySelectionChanged();
@@ -227,6 +239,11 @@ void EditHolder::play()
 
 void EditHolder::stop()
 {
+    if (auditionActive)
+    {
+        cancelAudition();
+        return;
+    }
     if (edit != nullptr)
     {
         edit->getTransport().stop(false, false);
@@ -317,6 +334,19 @@ void EditHolder::setMetronomeEnabled(bool enabled)
     notifyTransportChanged();
 }
 
+bool EditHolder::isPunchEnabled() const
+{
+    return edit != nullptr && edit->recordingPunchInOut.get();
+}
+
+void EditHolder::setPunchEnabled(bool enabled)
+{
+    if (edit == nullptr || isPunchEnabled() == enabled)
+        return;
+    edit->recordingPunchInOut = enabled;
+    notifyTransportChanged();
+}
+
 tracktion::TimePosition EditHolder::getPosition() const
 {
     if (edit != nullptr)
@@ -333,6 +363,36 @@ void EditHolder::setPosition(tracktion::TimePosition pos)
     }
 }
 
+void EditHolder::startAudition(tracktion::TimeRange range)
+{
+    if (edit == nullptr || range.isEmpty())
+        return;
+    if (auditionActive)
+        cancelAudition();
+    auditionWasPlaying = edit->getTransport().isPlaying();
+    auditionReturnPosition = edit->getTransport().getPosition();
+    auditionEnd = range.getEnd();
+    auditionActive = true;
+    edit->getTransport().setPosition(range.getStart());
+    edit->getTransport().play(false);
+    notifyTransportChanged();
+}
+
+void EditHolder::cancelAudition()
+{
+    if (edit == nullptr || !auditionActive)
+        return;
+    const bool resume = auditionWasPlaying;
+    const auto returnPosition = auditionReturnPosition;
+    auditionActive = false;
+    auditionWasPlaying = false;
+    edit->getTransport().stop(false, false);
+    edit->getTransport().setPosition(returnPosition);
+    if (resume)
+        edit->getTransport().play(false);
+    notifyTransportChanged();
+}
+
 tracktion::TimeRange EditHolder::getLoopRange() const
 {
     if (edit != nullptr)
@@ -347,6 +407,22 @@ void EditHolder::setLoopRange(tracktion::TimeRange range)
         edit->getTransport().setLoopRange(range);
         notifyTransportChanged();
     }
+}
+
+void EditHolder::setSelectionRange(SelectionRange range)
+{
+    if (range.time.getStart() < tracktion::TimePosition())
+        range.time = range.time.movedToStartAt({});
+    selectionRange = std::move(range);
+    notifySelectionChanged();
+}
+
+void EditHolder::clearSelectionRange()
+{
+    if (!selectionRange.isValid())
+        return;
+    selectionRange = {};
+    notifySelectionChanged();
 }
 
 void EditHolder::armTrackForRecording(int trackIndex, bool arm)
@@ -444,6 +520,37 @@ int EditHolder::getNextTrackOrder() const
     return nextOrder;
 }
 
+void EditHolder::normaliseTrackOrder()
+{
+    if (edit == nullptr)
+        return;
+    int index = 0;
+    for (auto* track : te::getAudioTracks(*edit))
+        track->state.setProperty(emberTrackOrderProperty, index++, &edit->getUndoManager());
+}
+
+void EditHolder::pruneSelection()
+{
+    if (edit == nullptr)
+    {
+        selectedTrackIDs.clear();
+        selectedClipIDs.clear();
+        selectedTrackID = {};
+        selectedClipID = {};
+        return;
+    }
+    selectedTrackIDs.removeIf([this](auto id)
+    {
+        return dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, id)) == nullptr;
+    });
+    selectedClipIDs.removeIf([this](auto id) { return te::findClipForID(*edit, id) == nullptr; });
+    if (selectedClipID.isValid() && te::findClipForID(*edit, selectedClipID) == nullptr)
+        selectedClipID = selectedClipIDs.isEmpty() ? te::EditItemID{} : selectedClipIDs.getLast();
+    if (selectedTrackID.isValid()
+        && dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, selectedTrackID)) == nullptr)
+        selectedTrackID = selectedTrackIDs.isEmpty() ? te::EditItemID{} : selectedTrackIDs.getLast();
+}
+
 te::AudioTrack* EditHolder::getSelectedTrack() const
 {
     if (edit == nullptr || selectedTrackID.isInvalid())
@@ -458,32 +565,153 @@ te::Clip* EditHolder::getSelectedClip() const
     return te::findClipForID(*edit, selectedClipID);
 }
 
-void EditHolder::selectTrack(te::EditItemID trackID)
+SelectionSnapshot EditHolder::getSelectionSnapshot() const
 {
-    if (selectedTrackID == trackID && selectedClipID.isInvalid())
-        return;
-    selectedTrackID = trackID;
+    return { selectedTrackIDs, selectedClipIDs, selectedTrackID, selectedClipID, selectionRange };
+}
+
+bool EditHolder::isTrackSelected(te::EditItemID trackID) const
+{
+    if (selectedTrackIDs.contains(trackID))
+        return true;
+    if (edit != nullptr)
+        for (auto clipID : selectedClipIDs)
+            if (auto* clip = te::findClipForID(*edit, clipID))
+                if (clip->getTrack() != nullptr && clip->getTrack()->itemID == trackID)
+                    return true;
+    return false;
+}
+
+bool EditHolder::isClipSelected(te::EditItemID clipID) const
+{
+    return selectedClipIDs.contains(clipID);
+}
+
+void EditHolder::setSelectedTracks(const juce::Array<te::EditItemID>& trackIDs,
+                                   te::EditItemID primary)
+{
+    selectedTrackIDs.clear();
+    selectedClipIDs.clear();
     selectedClipID = {};
+    if (edit != nullptr)
+        for (auto id : trackIDs)
+            if (dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, id)) != nullptr
+                && !selectedTrackIDs.contains(id))
+                selectedTrackIDs.add(id);
+    selectedTrackID = selectedTrackIDs.contains(primary) ? primary
+                    : selectedTrackIDs.isEmpty() ? te::EditItemID{} : selectedTrackIDs.getLast();
     notifySelectionChanged();
 }
 
-void EditHolder::selectClip(te::EditItemID clipID)
+void EditHolder::setSelectedClips(const juce::Array<te::EditItemID>& clipIDs,
+                                  te::EditItemID primary)
 {
-    if (edit == nullptr)
-        return;
-    if (auto* clip = te::findClipForID(*edit, clipID))
-    {
-        selectedClipID = clipID;
+    selectedTrackIDs.clear();
+    selectedClipIDs.clear();
+    if (edit != nullptr)
+        for (auto id : clipIDs)
+            if (te::findClipForID(*edit, id) != nullptr && !selectedClipIDs.contains(id))
+                selectedClipIDs.add(id);
+    selectedClipID = selectedClipIDs.contains(primary) ? primary
+                   : selectedClipIDs.isEmpty() ? te::EditItemID{} : selectedClipIDs.getLast();
+    selectedTrackID = {};
+    if (auto* clip = getSelectedClip())
         if (auto* track = clip->getTrack())
             selectedTrackID = track->itemID;
-        notifySelectionChanged();
+    notifySelectionChanged();
+}
+
+void EditHolder::selectTrack(te::EditItemID trackID, SelectionMode mode)
+{
+    if (edit == nullptr || dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, trackID)) == nullptr)
+        return;
+
+    auto next = selectedTrackIDs;
+    if (mode == SelectionMode::replace || !selectedClipIDs.isEmpty())
+        next = { trackID };
+    else if (mode == SelectionMode::toggle)
+    {
+        if (next.contains(trackID)) next.removeAllInstancesOf(trackID);
+        else next.add(trackID);
     }
+    else
+    {
+        auto tracks = getAudioTracks();
+        const int anchor = tracks.indexOf(dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, selectedTrackID)));
+        const int target = tracks.indexOf(dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, trackID)));
+        if (anchor >= 0 && target >= 0)
+        {
+            next.clear();
+            for (int index = juce::jmin(anchor, target); index <= juce::jmax(anchor, target); ++index)
+                next.add(tracks[index]->itemID);
+        }
+        else
+            next = { trackID };
+    }
+    setSelectedTracks(next, next.contains(trackID) ? trackID : te::EditItemID{});
+}
+
+void EditHolder::selectClip(te::EditItemID clipID, SelectionMode mode)
+{
+    if (edit == nullptr || te::findClipForID(*edit, clipID) == nullptr)
+        return;
+
+    auto next = selectedClipIDs;
+    if (mode == SelectionMode::replace || !selectedTrackIDs.isEmpty())
+        next = { clipID };
+    else if (mode == SelectionMode::toggle)
+    {
+        if (next.contains(clipID)) next.removeAllInstancesOf(clipID);
+        else next.add(clipID);
+    }
+    else
+    {
+        std::vector<te::Clip*> ordered;
+        for (auto* track : getAudioTracks())
+            for (auto* clip : track->getClips())
+                ordered.push_back(clip);
+        std::stable_sort(ordered.begin(), ordered.end(), [](const auto* left, const auto* right)
+        {
+            return left->getPosition().getStart() < right->getPosition().getStart();
+        });
+        const auto anchor = std::find_if(ordered.begin(), ordered.end(), [this](const auto* clip)
+        {
+            return clip->itemID == selectedClipID;
+        });
+        const auto target = std::find_if(ordered.begin(), ordered.end(), [clipID](const auto* clip)
+        {
+            return clip->itemID == clipID;
+        });
+        if (anchor != ordered.end() && target != ordered.end())
+        {
+            next.clear();
+            const auto first = juce::jmin(std::distance(ordered.begin(), anchor), std::distance(ordered.begin(), target));
+            const auto last = juce::jmax(std::distance(ordered.begin(), anchor), std::distance(ordered.begin(), target));
+            for (auto index = first; index <= last; ++index)
+                next.add(ordered[static_cast<size_t>(index)]->itemID);
+        }
+        else
+            next = { clipID };
+    }
+    setSelectedClips(next, next.contains(clipID) ? clipID : te::EditItemID{});
+}
+
+bool EditHolder::selectAllClips()
+{
+    juce::Array<te::EditItemID> ids;
+    for (auto* track : getAudioTracks())
+        for (auto* clip : track->getClips())
+            ids.add(clip->itemID);
+    setSelectedClips(ids, ids.isEmpty() ? te::EditItemID{} : ids.getLast());
+    return !ids.isEmpty();
 }
 
 void EditHolder::clearSelection()
 {
     selectedTrackID = {};
     selectedClipID = {};
+    selectedTrackIDs.clear();
+    selectedClipIDs.clear();
     notifySelectionChanged();
 }
 
@@ -513,6 +741,56 @@ void EditHolder::beginTransaction(const juce::String& name)
         edit->getUndoManager().beginNewTransaction(name);
 }
 
+void EditHolder::synchroniseSharedMidiPart(te::MidiClip& source)
+{
+    if (edit == nullptr)
+        return;
+    const auto sharedID = source.state.getProperty(emberSharedPartProperty).toString();
+    if (sharedID.isEmpty())
+        return;
+    for (auto* track : getAudioTracks())
+        for (auto* candidate : te::getClipsOfTypeRecursive<te::MidiClip>(*track))
+            if (candidate != &source
+                && candidate->state.getProperty(emberSharedPartProperty).toString() == sharedID)
+                candidate->getSequence().copyFrom(source.getSequence(), &edit->getUndoManager());
+}
+
+void EditHolder::synchroniseSharedAudioPart(te::ContainerClip& source)
+{
+    if (edit == nullptr)
+        return;
+    const auto sharedID = source.state.getProperty(emberSharedPartProperty).toString();
+    if (sharedID.isEmpty())
+        return;
+
+    std::vector<juce::ValueTree> sourceStates;
+    for (auto* child : source.getClips())
+        sourceStates.push_back(child->state.createCopy());
+    for (auto* track : getAudioTracks())
+        for (auto* candidate : te::getClipsOfTypeRecursive<te::ContainerClip>(*track))
+        {
+            if (candidate == &source
+                || candidate->state.getProperty(emberSharedPartProperty).toString() != sharedID)
+                continue;
+            std::vector<te::Clip*> oldChildren;
+            for (auto* child : candidate->getClips())
+                oldChildren.push_back(child);
+            for (auto* child : oldChildren)
+                child->removeFromParent();
+            const auto delta = candidate->getPosition().getStart() - source.getPosition().getStart();
+            for (auto state : sourceStates)
+            {
+                te::EditItemID::remapIDs(state, &edit->getUndoManager(), *edit);
+                if (auto* child = te::insertClipWithState(*candidate, state))
+                {
+                    auto position = child->getPosition();
+                    position.time = position.time + delta;
+                    child->setPosition(position);
+                }
+            }
+        }
+}
+
 te::AudioTrack* EditHolder::addTrack(const juce::String& name)
 {
     return addTypedTrack(TrackRole::audio, name);
@@ -523,23 +801,26 @@ te::AudioTrack* EditHolder::addTypedTrack(TrackRole role, const juce::String& na
     if (edit == nullptr)
         return nullptr;
 
-    const int trackOrder = getNextTrackOrder();
     beginTransaction("Add " + roleToString(role) + " track");
-    auto track = edit->insertNewAudioTrack(te::TrackInsertPoint::getEndOfTracks(*edit), nullptr);
+    auto insertPoint = getSelectedTrack() != nullptr
+        ? te::TrackInsertPoint(*getSelectedTrack(), false)
+        : te::TrackInsertPoint::getEndOfTracks(*edit);
+    auto track = edit->insertNewAudioTrack(insertPoint, nullptr);
     if (track != nullptr)
     {
         const auto defaultName = role == TrackRole::instrument ? "Instrument"
-                               : role == TrackRole::bus ? "Bus"
-                               : role == TrackRole::returnTrack ? "Return"
+                               : role == TrackRole::midi ? "MIDI"
+                               : role == TrackRole::group ? "Group"
+                               : role == TrackRole::fxChannel ? "FX Channel"
                                : "Audio";
         track->setName(name.isNotEmpty() ? name : defaultName);
         track->state.setProperty(emberRoleProperty, roleToString(role), &edit->getUndoManager());
         track->state.setProperty(emberColourProperty,
                                  static_cast<juce::int64>(fallbackTrackColour(track->getName()).getARGB()),
                                  &edit->getUndoManager());
-        track->state.setProperty(emberTrackOrderProperty, trackOrder, &edit->getUndoManager());
+        track->state.setProperty(emberTrackOrderProperty, getNextTrackOrder(), &edit->getUndoManager());
 
-        if (role == TrackRole::returnTrack)
+        if (role == TrackRole::fxChannel)
         {
             int nextBus = 0;
             for (auto* existing : getAudioTracks())
@@ -554,6 +835,9 @@ te::AudioTrack* EditHolder::addTypedTrack(TrackRole role, const juce::String& na
                 track->pluginList.insertPlugin(returnPlugin, 0, nullptr);
             }
         }
+        normaliseTrackOrder();
+        selectedTrackIDs = { track->itemID };
+        selectedClipIDs.clear();
         selectedTrackID = track->itemID;
         selectedClipID = {};
         notifyEditChanged();
@@ -564,13 +848,66 @@ te::AudioTrack* EditHolder::addTypedTrack(TrackRole role, const juce::String& na
 
 bool EditHolder::deleteSelectedTrack()
 {
-    auto* track = getSelectedTrack();
-    if (edit == nullptr || track == nullptr)
+    return deleteSelectedTracks();
+}
+
+bool EditHolder::deleteSelectedTracks()
+{
+    if (edit == nullptr)
         return false;
 
-    beginTransaction("Delete track");
-    edit->deleteTrack(track);
+    auto ids = selectedTrackIDs;
+    if (ids.isEmpty() && selectedTrackID.isValid())
+        ids.add(selectedTrackID);
+    juce::Array<te::AudioTrack*> tracks;
+    for (auto id : ids)
+        if (auto* track = dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, id)))
+            tracks.addIfNotAlreadyThere(track);
+    if (tracks.isEmpty())
+        return false;
+
+    beginTransaction(tracks.size() > 1 ? "Delete tracks" : "Delete track");
+    for (auto* track : tracks)
+        edit->deleteTrack(track);
+    selectedTrackIDs.clear();
+    selectedClipIDs.clear();
     selectedTrackID = {};
+    selectedClipID = {};
+    normaliseTrackOrder();
+    notifyEditChanged();
+    notifySelectionChanged();
+    return true;
+}
+
+bool EditHolder::duplicateSelectedTracks()
+{
+    if (edit == nullptr)
+        return false;
+    auto ids = selectedTrackIDs;
+    if (ids.isEmpty() && selectedTrackID.isValid())
+        ids.add(selectedTrackID);
+    auto orderedTracks = getAudioTracks();
+    std::vector<te::AudioTrack*> sources;
+    for (auto* track : orderedTracks)
+        if (ids.contains(track->itemID))
+            sources.push_back(track);
+    if (sources.empty())
+        return false;
+
+    beginTransaction(sources.size() > 1 ? "Duplicate tracks" : "Duplicate track");
+    juce::Array<te::EditItemID> duplicates;
+    for (auto* source : sources)
+        if (auto copy = edit->copyTrack(source, te::TrackInsertPoint(*source, false)))
+        {
+            copy->setName(source->getName() + " Copy");
+            duplicates.add(copy->itemID);
+        }
+    if (duplicates.isEmpty())
+        return false;
+    normaliseTrackOrder();
+    selectedTrackIDs = duplicates;
+    selectedClipIDs.clear();
+    selectedTrackID = duplicates.getLast();
     selectedClipID = {};
     notifyEditChanged();
     notifySelectionChanged();
@@ -593,24 +930,33 @@ bool EditHolder::renameTrack(te::EditItemID trackID, const juce::String& name)
 
 bool EditHolder::reorderTrack(te::EditItemID trackID, int targetIndex)
 {
-    if (edit == nullptr || trackID.isInvalid())
-        return false;
+    return reorderTracks({ trackID }, targetIndex);
+}
 
+bool EditHolder::reorderTracks(const juce::Array<te::EditItemID>& trackIDs, int insertionIndex)
+{
+    if (edit == nullptr || trackIDs.isEmpty())
+        return false;
     auto tracks = getAudioTracks();
-    int sourceIndex = -1;
-    for (int index = 0; index < tracks.size(); ++index)
-        if (tracks[index]->itemID == trackID)
-            sourceIndex = index;
-
-    if (!juce::isPositiveAndBelow(sourceIndex, tracks.size())
-        || !juce::isPositiveAndBelow(targetIndex, tracks.size())
-        || sourceIndex == targetIndex)
+    juce::Array<te::AudioTrack*> moving, remaining;
+    for (auto* track : tracks)
+        (trackIDs.contains(track->itemID) ? moving : remaining).add(track);
+    if (moving.isEmpty())
         return false;
+    insertionIndex = juce::jlimit(0, remaining.size(), insertionIndex);
 
-    tracks.move(sourceIndex, targetIndex);
-    beginTransaction("Reorder track");
-    for (int index = 0; index < tracks.size(); ++index)
-        tracks[index]->state.setProperty(emberTrackOrderProperty, index, &edit->getUndoManager());
+    beginTransaction(moving.size() > 1 ? "Reorder tracks" : "Reorder track");
+    te::Track* preceding = insertionIndex > 0 ? remaining[insertionIndex - 1] : nullptr;
+    te::Track* following = insertionIndex < remaining.size() ? remaining[insertionIndex] : nullptr;
+    for (auto* track : moving)
+    {
+        if (preceding != nullptr)
+            edit->moveTrack(track, te::TrackInsertPoint(nullptr, preceding));
+        else if (following != nullptr)
+            edit->moveTrack(track, te::TrackInsertPoint(*following, true));
+        preceding = track;
+    }
+    normaliseTrackOrder();
     notifyEditChanged();
     return true;
 }
@@ -660,7 +1006,7 @@ TrackRole EditHolder::getTrackRole(te::EditItemID trackID) const
     for (auto* plugin : track->pluginList)
     {
         if (dynamic_cast<te::AuxReturnPlugin*>(plugin) != nullptr)
-            return TrackRole::returnTrack;
+            return TrackRole::fxChannel;
         if (plugin->isSynth())
             return TrackRole::instrument;
     }
@@ -942,11 +1288,39 @@ void EditHolder::setWritingAutomation(bool enabled)
     notifyEditChanged();
 }
 
+ClipKind EditHolder::getClipKind(const te::Clip& clip) const
+{
+    if (dynamic_cast<const te::ContainerClip*>(&clip) != nullptr)
+        return ClipKind::audioPart;
+    if (dynamic_cast<const te::WaveAudioClip*>(&clip) != nullptr)
+        return ClipKind::audioEvent;
+    if (dynamic_cast<const te::MidiClip*>(&clip) != nullptr)
+        return ClipKind::midiPart;
+    return ClipKind::unsupported;
+}
+
+bool EditHolder::canPlaceClipKindOnTrack(ClipKind kind, te::EditItemID trackID) const
+{
+    if (edit == nullptr || trackID.isInvalid())
+        return false;
+    const auto role = getTrackRole(trackID);
+    return ((kind == ClipKind::audioEvent || kind == ClipKind::audioPart)
+                && role == TrackRole::audio)
+        || (kind == ClipKind::midiPart
+                && (role == TrackRole::instrument || role == TrackRole::midi));
+}
+
+bool EditHolder::canPlaceClipOnTrack(const te::Clip& clip, te::EditItemID trackID) const
+{
+    return canPlaceClipKindOnTrack(getClipKind(clip), trackID);
+}
+
 te::WaveAudioClip* EditHolder::importAudioFile(const juce::File& file, int trackIndex,
                                                tracktion::TimePosition position)
 {
     auto* track = getTrackAt(trackIndex);
-    if (track == nullptr || !file.existsAsFile())
+    if (track == nullptr || !file.existsAsFile()
+        || !canPlaceClipKindOnTrack(ClipKind::audioEvent, track->itemID))
         return nullptr;
 
     te::AudioFile audioFile(emberEngine.getEngine(), file);
@@ -959,6 +1333,8 @@ te::WaveAudioClip* EditHolder::importAudioFile(const juce::File& file, int track
         te::ClipPosition{ tracktion::TimeRange(position, length) }, false);
     if (clip != nullptr)
     {
+        selectedTrackIDs.clear();
+        selectedClipIDs = { clip->itemID };
         selectedTrackID = track->itemID;
         selectedClipID = clip->itemID;
         notifyEditChanged();
@@ -988,10 +1364,16 @@ te::MidiClip* EditHolder::importMidiFile(const juce::File& file, tracktion::Time
         return nullptr;
 
     auto* track = getSelectedTrack();
-    if (track == nullptr)
-        track = getTrackAt(0);
-    if (track == nullptr)
-        track = addTrack("MIDI");
+    if (track == nullptr || !canPlaceClipKindOnTrack(ClipKind::midiPart, track->itemID))
+    {
+        track = nullptr;
+        for (auto* candidate : getAudioTracks())
+            if (canPlaceClipKindOnTrack(ClipKind::midiPart, candidate->itemID))
+            {
+                track = candidate;
+                break;
+            }
+    }
     if (track == nullptr)
         return nullptr;
 
@@ -1001,6 +1383,8 @@ te::MidiClip* EditHolder::importMidiFile(const juce::File& file, tracktion::Time
     if (clip == nullptr)
         return nullptr;
     clip->getSequence().importMidiSequence(merged, edit.get(), position, &edit->getUndoManager());
+    selectedTrackIDs.clear();
+    selectedClipIDs = { clip->itemID };
     selectedTrackID = track->itemID;
     selectedClipID = clip->itemID;
     notifyEditChanged();
@@ -1042,12 +1426,15 @@ te::MidiClip* EditHolder::createMidiClip(int trackIndex, tracktion::TimeRange ra
                                          const juce::String& name)
 {
     auto* track = getTrackAt(trackIndex);
-    if (track == nullptr || range.isEmpty())
+    if (track == nullptr || range.isEmpty()
+        || !canPlaceClipKindOnTrack(ClipKind::midiPart, track->itemID))
         return nullptr;
     beginTransaction("Create MIDI clip");
     auto clip = track->insertMIDIClip(name, range, nullptr);
     if (clip != nullptr)
     {
+        selectedTrackIDs.clear();
+        selectedClipIDs = { clip->itemID };
         selectedTrackID = track->itemID;
         selectedClipID = clip->itemID;
         notifyEditChanged();
@@ -1056,9 +1443,412 @@ te::MidiClip* EditHolder::createMidiClip(int trackIndex, tracktion::TimeRange ra
     return clip.get();
 }
 
+te::ContainerClip* EditHolder::createAudioPart(int trackIndex, tracktion::TimeRange range,
+                                               const juce::String& name)
+{
+    auto* track = getTrackAt(trackIndex);
+    if (track == nullptr || range.isEmpty()
+        || !canPlaceClipKindOnTrack(ClipKind::audioPart, track->itemID))
+        return nullptr;
+
+    beginTransaction("Create Audio Part");
+    auto* part = dynamic_cast<te::ContainerClip*>(
+        track->insertNewClip(te::TrackItem::Type::container, name, range, nullptr));
+    if (part == nullptr)
+        return nullptr;
+
+    selectedTrackIDs.clear();
+    selectedClipIDs = { part->itemID };
+    selectedTrackID = track->itemID;
+    selectedClipID = part->itemID;
+    selectionRange = {};
+    notifyEditChanged();
+    notifySelectionChanged();
+    return part;
+}
+
+te::Clip* EditHolder::createPartForTrack(int trackIndex, tracktion::TimeRange range)
+{
+    auto* track = getTrackAt(trackIndex);
+    if (track == nullptr)
+        return nullptr;
+    const auto role = getTrackRole(track->itemID);
+    if (role == TrackRole::audio)
+        return createAudioPart(trackIndex, range);
+    if (role == TrackRole::instrument || role == TrackRole::midi)
+        return createMidiClip(trackIndex, range, "MIDI Part");
+    return nullptr;
+}
+
+bool EditHolder::convertSelectedAudioEventsToPart()
+{
+    if (edit == nullptr)
+        return false;
+    auto ids = selectedClipIDs;
+    if (ids.isEmpty() && selectedClipID.isValid())
+        ids.add(selectedClipID);
+
+    std::vector<te::WaveAudioClip*> events;
+    te::AudioTrack* track = nullptr;
+    tracktion::TimePosition start = tracktion::TimePosition::fromSeconds(std::numeric_limits<double>::max());
+    tracktion::TimePosition end;
+    for (auto id : ids)
+    {
+        auto* event = dynamic_cast<te::WaveAudioClip*>(te::findClipForID(*edit, id));
+        auto* owner = event != nullptr ? dynamic_cast<te::AudioTrack*>(event->getTrack()) : nullptr;
+        if (event == nullptr || owner == nullptr || (track != nullptr && owner != track))
+            return false;
+        track = owner;
+        events.push_back(event);
+        start = juce::jmin(start, event->getPosition().getStart());
+        end = juce::jmax(end, event->getPosition().getEnd());
+    }
+    if (events.empty() || track == nullptr || end <= start)
+        return false;
+
+    std::vector<juce::ValueTree> states;
+    states.reserve(events.size());
+    for (auto* event : events)
+        states.push_back(event->state.createCopy());
+
+    beginTransaction(events.size() > 1 ? "Events to Part" : "Event to Part");
+    auto* part = dynamic_cast<te::ContainerClip*>(
+        track->insertNewClip(te::TrackItem::Type::container, "Audio Part", { start, end }, nullptr));
+    if (part == nullptr)
+        return false;
+    for (auto* event : events)
+        event->removeFromParent();
+    for (auto& state : states)
+        if (te::insertClipWithState(*part, state) == nullptr)
+        {
+            edit->getUndoManager().undoCurrentTransactionOnly();
+            return false;
+        }
+
+    selectedTrackIDs.clear();
+    selectedClipIDs = { part->itemID };
+    selectedTrackID = track->itemID;
+    selectedClipID = part->itemID;
+    notifyEditChanged();
+    notifySelectionChanged();
+    return true;
+}
+
+bool EditHolder::dissolveSelectedAudioPart()
+{
+    auto* part = dynamic_cast<te::ContainerClip*>(getSelectedClip());
+    auto* track = part != nullptr ? dynamic_cast<te::AudioTrack*>(part->getTrack()) : nullptr;
+    if (edit == nullptr || part == nullptr || track == nullptr)
+        return false;
+
+    std::vector<juce::ValueTree> states;
+    for (auto* child : part->getClips())
+        states.push_back(child->state.createCopy());
+    if (states.empty())
+        return false;
+
+    beginTransaction("Dissolve Part");
+    part->removeFromParent();
+    juce::Array<te::EditItemID> dissolved;
+    for (auto& state : states)
+        if (auto* child = track->insertClipWithState(state))
+            dissolved.add(child->itemID);
+        else
+        {
+            edit->getUndoManager().undoCurrentTransactionOnly();
+            return false;
+        }
+
+    selectedTrackIDs.clear();
+    selectedClipIDs = dissolved;
+    selectedTrackID = track->itemID;
+    selectedClipID = dissolved.getLast();
+    notifyEditChanged();
+    notifySelectionChanged();
+    return true;
+}
+
+bool EditHolder::glueSelectedClips(bool includeFollowing)
+{
+    auto* selected = getSelectedClip();
+    auto* track = selected != nullptr ? dynamic_cast<te::AudioTrack*>(selected->getTrack()) : nullptr;
+    if (edit == nullptr || selected == nullptr || track == nullptr)
+        return false;
+
+    std::vector<te::Clip*> ordered;
+    for (auto* clip : track->getClips())
+        ordered.push_back(clip);
+    std::sort(ordered.begin(), ordered.end(), [](auto* a, auto* b)
+    {
+        return a->getPosition().getStart() < b->getPosition().getStart();
+    });
+    const auto selectedIt = std::find(ordered.begin(), ordered.end(), selected);
+    if (selectedIt == ordered.end() || std::next(selectedIt) == ordered.end())
+        return false;
+    const auto lastIt = includeFollowing ? ordered.end() : std::next(selectedIt, 2);
+
+    juce::Array<te::MidiClip*> midi;
+    juce::Array<te::EditItemID> audioIDs;
+    for (auto it = selectedIt; it != lastIt; ++it)
+        if (auto* clip = dynamic_cast<te::MidiClip*>(*it))
+            midi.add(clip);
+        else if (dynamic_cast<te::WaveAudioClip*>(*it) != nullptr)
+            audioIDs.add((*it)->itemID);
+        else
+            return false;
+
+    if (!midi.isEmpty())
+    {
+        if (midi.size() != std::distance(selectedIt, lastIt))
+            return false;
+        const auto mergedStart = midi.getFirst()->getPosition().getStart();
+        const auto mergedEnd = midi.getLast()->getPosition().getEnd();
+        beginTransaction(includeFollowing ? "Glue following MIDI Parts" : "Glue MIDI Parts");
+        const auto result = te::mergeMidiClips(midi, nullptr);
+        if (result.failed())
+            return false;
+        selectedClipIDs.clear();
+        selectedClipID = {};
+        for (auto* candidate : track->getClips())
+            if (dynamic_cast<te::MidiClip*>(candidate) != nullptr
+                && candidate->getPosition().getStart() == mergedStart
+                && candidate->getPosition().getEnd() == mergedEnd)
+            {
+                selectedClipIDs.add(candidate->itemID);
+                selectedClipID = candidate->itemID;
+                break;
+            }
+        notifyEditChanged();
+        notifySelectionChanged();
+        return true;
+    }
+
+    std::vector<te::WaveAudioClip*> audio;
+    audio.reserve(audioIDs.size());
+    for (auto id : audioIDs)
+        if (auto* event = dynamic_cast<te::WaveAudioClip*>(te::findClipForID(*edit, id)))
+            audio.push_back(event);
+    const bool canRestoreSingleEvent = audio.size() == audioIDs.size() && audio.size() > 1
+        && std::all_of(std::next(audio.begin()), audio.end(), [first = audio.front()](auto* event)
+        {
+            return event->getOriginalFile() == first->getOriginalFile()
+                && event->getPosition().getStartOfSource() == first->getPosition().getStartOfSource();
+        })
+        && std::adjacent_find(audio.begin(), audio.end(), [](auto* left, auto* right)
+        {
+            return left->getPosition().getEnd() != right->getPosition().getStart();
+        }) == audio.end();
+    if (canRestoreSingleEvent)
+    {
+        beginTransaction(includeFollowing ? "Glue following Audio Events" : "Glue Audio Events");
+        auto mergedPosition = audio.front()->getPosition();
+        mergedPosition.time = { mergedPosition.getStart(), audio.back()->getPosition().getEnd() };
+        audio.front()->setPosition(mergedPosition);
+        for (auto it = std::next(audio.begin()); it != audio.end(); ++it)
+            (*it)->removeFromParent();
+        selectedClipIDs = { audio.front()->itemID };
+        selectedClipID = audio.front()->itemID;
+        selectedTrackID = track->itemID;
+        notifyEditChanged();
+        notifySelectionChanged();
+        return true;
+    }
+
+    setSelectedClips(audioIDs, audioIDs.getFirst());
+    return convertSelectedAudioEventsToPart();
+}
+
+bool EditHolder::eraseClipAndFollowing(te::EditItemID clipID, bool includeFollowing)
+{
+    if (edit == nullptr)
+        return false;
+    auto* clip = te::findClipForID(*edit, clipID);
+    auto* parent = clip != nullptr ? clip->getParent() : nullptr;
+    if (clip == nullptr || parent == nullptr)
+        return false;
+
+    std::vector<te::Clip*> toDelete;
+    for (auto* candidate : parent->getClips())
+        if (candidate == clip || (includeFollowing
+            && candidate->getPosition().getStart() >= clip->getPosition().getStart()))
+            toDelete.push_back(candidate);
+    beginTransaction(includeFollowing ? "Erase Event and Following" : "Erase Event");
+    for (auto* candidate : toDelete)
+        candidate->removeFromParent();
+    if (auto* part = dynamic_cast<te::ContainerClip*>(parent))
+        synchroniseSharedAudioPart(*part);
+    clearSelection();
+    notifyEditChanged();
+    return true;
+}
+
+bool EditHolder::glueClipWithNext(te::EditItemID clipID, bool includeFollowing)
+{
+    if (edit == nullptr)
+        return false;
+    auto* selected = te::findClipForID(*edit, clipID);
+    auto* parent = selected != nullptr ? selected->getParent() : nullptr;
+    if (selected == nullptr || parent == nullptr)
+        return false;
+    std::vector<te::WaveAudioClip*> ordered;
+    for (auto* candidate : parent->getClips())
+        if (auto* event = dynamic_cast<te::WaveAudioClip*>(candidate))
+            ordered.push_back(event);
+    std::sort(ordered.begin(), ordered.end(), [](auto* left, auto* right)
+    {
+        return left->getPosition().getStart() < right->getPosition().getStart();
+    });
+    const auto selectedIt = std::find(ordered.begin(), ordered.end(), selected);
+    if (selectedIt == ordered.end() || std::next(selectedIt) == ordered.end())
+        return false;
+    const auto lastIt = includeFollowing ? ordered.end() : std::next(selectedIt, 2);
+    auto* first = *selectedIt;
+    auto previousEnd = first->getPosition().getEnd();
+    for (auto it = std::next(selectedIt); it != lastIt; ++it)
+    {
+        if ((*it)->getOriginalFile() != first->getOriginalFile()
+            || (*it)->getPosition().getStartOfSource() != first->getPosition().getStartOfSource()
+            || (*it)->getPosition().getStart() != previousEnd)
+            return false;
+        previousEnd = (*it)->getPosition().getEnd();
+    }
+    beginTransaction(includeFollowing ? "Glue following Audio Events" : "Glue Audio Events");
+    auto position = first->getPosition();
+    position.time = { position.getStart(), previousEnd };
+    first->setPosition(position);
+    for (auto it = std::next(selectedIt); it != lastIt; ++it)
+        (*it)->removeFromParent();
+    if (auto* part = dynamic_cast<te::ContainerClip*>(parent))
+        synchroniseSharedAudioPart(*part);
+    notifyEditChanged();
+    return true;
+}
+
+te::EditItemID EditHolder::moveClipInParent(te::EditItemID clipID,
+                                             tracktion::TimePosition newStart,
+                                             bool copy, bool startNewTransaction)
+{
+    if (edit == nullptr)
+        return {};
+    auto* clip = te::findClipForID(*edit, clipID);
+    auto* parent = clip != nullptr ? clip->getParent() : nullptr;
+    auto* part = dynamic_cast<te::ContainerClip*>(parent);
+    if (clip == nullptr || parent == nullptr || part == nullptr || newStart < part->getPosition().getStart()
+        || newStart + clip->getPosition().getLength() > part->getPosition().getEnd())
+        return {};
+    if (startNewTransaction)
+        beginTransaction(copy ? "Copy Audio Event" : "Move Audio Event");
+    te::Clip* result = clip;
+    if (copy)
+    {
+        auto state = clip->state.createCopy();
+        te::EditItemID::remapIDs(state, &edit->getUndoManager(), *edit);
+        result = te::insertClipWithState(*parent, state);
+        if (result == nullptr)
+            return {};
+    }
+    auto position = result->getPosition();
+    position.time = position.time.movedToStartAt(newStart);
+    result->setPosition(position);
+    synchroniseSharedAudioPart(*part);
+    notifyEditChanged();
+    return result->itemID;
+}
+
 void EditHolder::beginClipEditGesture(const juce::String& name)
 {
     beginTransaction(name);
+}
+
+bool EditHolder::placeSelectedClips(const std::vector<ClipPlacement>& placements, bool copy,
+                                    bool startNewTransaction, bool sharedCopy)
+{
+    if (edit == nullptr || placements.empty())
+        return false;
+
+    struct ResolvedPlacement
+    {
+        te::Clip* clip = nullptr;
+        te::AudioTrack* target = nullptr;
+        tracktion::TimePosition start;
+    };
+    std::vector<ResolvedPlacement> resolved;
+    resolved.reserve(placements.size());
+    std::set<uint64_t> seen;
+    for (const auto& placement : placements)
+    {
+        auto* clip = te::findClipForID(*edit, placement.clipID);
+        auto* target = dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, placement.targetTrackID));
+        auto* source = clip != nullptr ? dynamic_cast<te::AudioTrack*>(clip->getTrack()) : nullptr;
+        const bool remainsOnLegacyTrack = !copy && source == target;
+        if (clip == nullptr || target == nullptr || placement.newStart < tracktion::TimePosition()
+            || (!remainsOnLegacyTrack && !canPlaceClipOnTrack(*clip, target->itemID))
+            || !seen.insert(placement.clipID.getRawID()).second)
+            return false;
+        resolved.push_back({ clip, target, placement.newStart });
+    }
+
+    if (startNewTransaction)
+        beginTransaction(copy ? "Copy clips" : "Move clips");
+
+    juce::Array<te::EditItemID> resultIDs;
+    te::EditItemID newPrimary;
+    const auto oldPrimary = selectedClipID;
+    for (const auto& item : resolved)
+    {
+        auto* sourceTrack = dynamic_cast<te::AudioTrack*>(item.clip->getTrack());
+        if (!copy && sourceTrack == item.target)
+        {
+            auto position = item.clip->getPosition();
+            position.time = position.time.movedToStartAt(item.start);
+            item.clip->setPosition(position);
+            resultIDs.add(item.clip->itemID);
+            if (item.clip->itemID == oldPrimary)
+                newPrimary = item.clip->itemID;
+            continue;
+        }
+
+        if (copy && sharedCopy
+            && (getClipKind(*item.clip) == ClipKind::midiPart
+                || getClipKind(*item.clip) == ClipKind::audioPart))
+        {
+            auto sharedID = item.clip->state.getProperty(emberSharedPartProperty).toString();
+            if (sharedID.isEmpty())
+            {
+                sharedID = juce::Uuid().toString();
+                item.clip->state.setProperty(emberSharedPartProperty, sharedID,
+                                             &edit->getUndoManager());
+            }
+        }
+        auto state = item.clip->state.createCopy();
+        te::EditItemID::remapIDs(state, &edit->getUndoManager(), *edit);
+        auto* inserted = item.target->insertClipWithState(state);
+        if (inserted == nullptr)
+        {
+            if (startNewTransaction)
+                edit->getUndoManager().undoCurrentTransactionOnly();
+            return false;
+        }
+        auto position = inserted->getPosition();
+        position.time = position.time.movedToStartAt(item.start);
+        inserted->setPosition(position);
+        resultIDs.add(inserted->itemID);
+        if (item.clip->itemID == oldPrimary)
+            newPrimary = inserted->itemID;
+        if (!copy)
+            item.clip->removeFromParent();
+    }
+
+    selectedTrackIDs.clear();
+    selectedClipIDs = resultIDs;
+    selectedClipID = newPrimary.isValid() ? newPrimary : resultIDs.getLast();
+    selectedTrackID = {};
+    if (auto* primary = getSelectedClip())
+        if (primary->getTrack() != nullptr)
+            selectedTrackID = primary->getTrack()->itemID;
+    notifyEditChanged();
+    notifySelectionChanged();
+    return true;
 }
 
 bool EditHolder::moveSelectedClip(tracktion::TimePosition newStart, bool startNewTransaction)
@@ -1172,12 +1962,68 @@ bool EditHolder::splitSelectedClip(tracktion::TimePosition at)
     beginTransaction("Split clip");
     if (auto* right = track->splitClip(*clip, at))
     {
+        selectedTrackIDs.clear();
+        selectedClipIDs = { clip->itemID, right->itemID };
         selectedClipID = right->itemID;
         notifyEditChanged();
         notifySelectionChanged();
         return true;
     }
     return false;
+}
+
+bool EditHolder::splitSelectedClips(tracktion::TimePosition at)
+{
+    if (edit == nullptr)
+        return false;
+    auto ids = selectedClipIDs;
+    if (ids.isEmpty() && selectedClipID.isValid())
+        ids.add(selectedClipID);
+    std::vector<te::Clip*> clips;
+    for (auto id : ids)
+        if (auto* clip = te::findClipForID(*edit, id); clip != nullptr
+            && clip->getPosition().time.reduced(tracktion::TimeDuration::fromSeconds(0.001)).contains(at))
+            clips.push_back(clip);
+    if (clips.empty())
+        return false;
+
+    beginTransaction(clips.size() > 1 ? "Split clips" : "Split clip");
+    juce::Array<te::EditItemID> resultIDs;
+    for (auto* clip : clips)
+        if (auto* track = dynamic_cast<te::ClipTrack*>(clip->getTrack()))
+            if (auto* right = track->splitClip(*clip, at))
+            {
+                resultIDs.add(clip->itemID);
+                resultIDs.add(right->itemID);
+            }
+    if (resultIDs.isEmpty())
+        return false;
+    selectedTrackIDs.clear();
+    selectedClipIDs = resultIDs;
+    selectedClipID = resultIDs.getLast();
+    if (auto* primary = getSelectedClip())
+        selectedTrackID = primary->getTrack() != nullptr ? primary->getTrack()->itemID : te::EditItemID{};
+    notifyEditChanged();
+    notifySelectionChanged();
+    return true;
+}
+
+bool EditHolder::splitClipAt(te::EditItemID clipID, tracktion::TimePosition at)
+{
+    if (edit == nullptr)
+        return false;
+    auto* clip = te::findClipForID(*edit, clipID);
+    auto* parent = clip != nullptr ? clip->getParent() : nullptr;
+    if (clip == nullptr || parent == nullptr || !clip->getPosition().time.contains(at))
+        return false;
+    beginTransaction("Split Event");
+    const auto created = te::split(*parent, at);
+    if (created.isEmpty())
+        return false;
+    if (auto* part = dynamic_cast<te::ContainerClip*>(parent))
+        synchroniseSharedAudioPart(*part);
+    notifyEditChanged();
+    return true;
 }
 
 bool EditHolder::duplicateSelectedClip()
@@ -1194,6 +2040,8 @@ bool EditHolder::duplicateSelectedClip()
         auto position = duplicate->getPosition();
         position.time = position.time.movedToStartAt(clip->getPosition().getEnd());
         duplicate->setPosition(position);
+        selectedTrackIDs.clear();
+        selectedClipIDs = { duplicate->itemID };
         selectedClipID = duplicate->itemID;
         notifyEditChanged();
         notifySelectionChanged();
@@ -1202,14 +2050,133 @@ bool EditHolder::duplicateSelectedClip()
     return false;
 }
 
+bool EditHolder::duplicateSelectedClips()
+{
+    if (edit == nullptr)
+        return false;
+    auto ids = selectedClipIDs;
+    if (ids.isEmpty() && selectedClipID.isValid())
+        ids.add(selectedClipID);
+    if (ids.isEmpty())
+        return false;
+    tracktion::TimePosition earliest = tracktion::TimePosition::fromSeconds(std::numeric_limits<double>::max());
+    tracktion::TimePosition latest;
+    std::vector<ClipPlacement> placements;
+    for (auto id : ids)
+        if (auto* clip = te::findClipForID(*edit, id))
+        {
+            earliest = juce::jmin(earliest, clip->getPosition().getStart());
+            latest = juce::jmax(latest, clip->getPosition().getEnd());
+        }
+    const auto delta = latest - earliest;
+    if (delta <= tracktion::TimeDuration())
+        return false;
+    for (auto id : ids)
+        if (auto* clip = te::findClipForID(*edit, id); clip != nullptr && clip->getTrack() != nullptr)
+            placements.push_back({ id, clip->getTrack()->itemID, clip->getPosition().getStart() + delta });
+    return placeSelectedClips(placements, true, true);
+}
+
 bool EditHolder::deleteSelectedClip()
 {
-    auto* clip = getSelectedClip();
-    if (clip == nullptr)
+    return deleteSelectedClips();
+}
+
+bool EditHolder::deleteSelectedClips()
+{
+    if (edit == nullptr)
         return false;
-    beginTransaction("Delete clip");
-    clip->removeFromParent();
+    auto ids = selectedClipIDs;
+    if (ids.isEmpty() && selectedClipID.isValid())
+        ids.add(selectedClipID);
+    std::vector<te::Clip*> clips;
+    for (auto id : ids)
+        if (auto* clip = te::findClipForID(*edit, id))
+            clips.push_back(clip);
+    if (clips.empty())
+        return false;
+    beginTransaction(clips.size() > 1 ? "Delete clips" : "Delete clip");
+    for (auto* clip : clips)
+        clip->removeFromParent();
+    selectedTrackIDs.clear();
+    selectedClipIDs.clear();
     selectedClipID = {};
+    notifyEditChanged();
+    notifySelectionChanged();
+    return true;
+}
+
+bool EditHolder::deleteSelection()
+{
+    return !selectedClipIDs.isEmpty() || selectedClipID.isValid()
+        ? deleteSelectedClips() : deleteSelectedTracks();
+}
+
+bool EditHolder::copySelectedClips()
+{
+    if (edit == nullptr)
+        return false;
+    auto ids = selectedClipIDs;
+    if (ids.isEmpty() && selectedClipID.isValid())
+        ids.add(selectedClipID);
+    std::vector<te::Clip*> clips;
+    tracktion::TimePosition base = tracktion::TimePosition::fromSeconds(std::numeric_limits<double>::max());
+    for (auto id : ids)
+        if (auto* clip = te::findClipForID(*edit, id); clip != nullptr && clip->getTrack() != nullptr)
+        {
+            clips.push_back(clip);
+            base = juce::jmin(base, clip->getPosition().getStart());
+        }
+    if (clips.empty())
+        return false;
+    clipClipboard.clear();
+    for (auto* clip : clips)
+        clipClipboard.push_back({ clip->state.createCopy(), clip->getTrack()->itemID,
+                                  clip->getPosition().getStart() - base, getClipKind(*clip) });
+    return true;
+}
+
+bool EditHolder::cutSelectedClips()
+{
+    return copySelectedClips() && deleteSelectedClips();
+}
+
+bool EditHolder::pasteClipsAt(tracktion::TimePosition position)
+{
+    if (edit == nullptr || clipClipboard.empty())
+        return false;
+    struct Target { const ClipboardClip* source; te::AudioTrack* track; ClipKind kind; };
+    std::vector<Target> targets;
+    for (const auto& item : clipClipboard)
+    {
+        auto* track = dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, item.sourceTrackID));
+        if (track == nullptr || !canPlaceClipKindOnTrack(item.kind, track->itemID))
+            return false;
+        targets.push_back({ &item, track, item.kind });
+    }
+
+    beginTransaction(targets.size() > 1 ? "Paste clips" : "Paste clip");
+    juce::Array<te::EditItemID> pasted;
+    for (const auto& target : targets)
+    {
+        auto state = target.source->state.createCopy();
+        te::EditItemID::remapIDs(state, &edit->getUndoManager(), *edit);
+        auto* clip = target.track->insertClipWithState(state);
+        if (clip == nullptr)
+        {
+            edit->getUndoManager().undoCurrentTransactionOnly();
+            return false;
+        }
+        auto clipPosition = clip->getPosition();
+        clipPosition.time = clipPosition.time.movedToStartAt(position + target.source->relativeStart);
+        clip->setPosition(clipPosition);
+        pasted.add(clip->itemID);
+    }
+    selectedTrackIDs.clear();
+    selectedClipIDs = pasted;
+    selectedClipID = pasted.getLast();
+    if (auto* primary = getSelectedClip())
+        selectedTrackID = primary->getTrack() != nullptr ? primary->getTrack()->itemID : te::EditItemID{};
     notifyEditChanged();
     notifySelectionChanged();
     return true;
@@ -1278,8 +2245,201 @@ bool EditHolder::setSelectedClipMuted(bool muted)
         return false;
     beginTransaction(muted ? "Mute clip" : "Unmute clip");
     clip->setMuted(muted);
+    if (auto* part = dynamic_cast<te::ContainerClip*>(clip->getParent()))
+        synchroniseSharedAudioPart(*part);
     notifyEditChanged();
     return true;
+}
+
+bool EditHolder::setClipMuted(te::EditItemID clipID, bool muted)
+{
+    if (edit == nullptr)
+        return false;
+    auto* clip = te::findClipForID(*edit, clipID);
+    if (clip == nullptr)
+        return false;
+    beginTransaction(muted ? "Mute Event" : "Unmute Event");
+    clip->setMuted(muted);
+    if (auto* part = dynamic_cast<te::ContainerClip*>(clip->getParent()))
+        synchroniseSharedAudioPart(*part);
+    notifyEditChanged();
+    return true;
+}
+
+bool EditHolder::setSelectedClipsMuted(bool muted, bool startNewTransaction)
+{
+    if (edit == nullptr)
+        return false;
+    auto ids = selectedClipIDs;
+    if (ids.isEmpty() && selectedClipID.isValid())
+        ids.add(selectedClipID);
+    std::vector<te::Clip*> clips;
+    for (auto id : ids)
+        if (auto* clip = te::findClipForID(*edit, id))
+            clips.push_back(clip);
+    if (clips.empty())
+        return false;
+    if (startNewTransaction)
+        beginTransaction(muted ? "Mute clips" : "Unmute clips");
+    for (auto* clip : clips)
+        clip->setMuted(muted);
+    notifyEditChanged();
+    return true;
+}
+
+bool EditHolder::setSelectedClipsColour(juce::Colour colour)
+{
+    if (edit == nullptr)
+        return false;
+    auto ids = selectedClipIDs;
+    if (ids.isEmpty() && selectedClipID.isValid())
+        ids.add(selectedClipID);
+    if (ids.isEmpty())
+        return false;
+    beginTransaction(ids.size() > 1 ? "Colour Events" : "Colour Event");
+    bool changed = false;
+    for (auto id : ids)
+        if (auto* clip = te::findClipForID(*edit, id))
+        {
+            clip->state.setProperty(emberClipColourProperty,
+                static_cast<juce::int64>(colour.getARGB()), &edit->getUndoManager());
+            changed = true;
+        }
+    if (changed)
+        notifyEditChanged();
+    return changed;
+}
+
+bool EditHolder::deleteSelectionRange()
+{
+    if (edit == nullptr || !selectionRange.isValid())
+        return false;
+    beginTransaction("Delete Range");
+    bool changed = false;
+    for (auto trackID : selectionRange.trackIDs)
+        if (auto* track = dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, trackID)))
+        {
+            for (auto* clip : track->getClips())
+                changed = changed || clip->getPosition().time.overlaps(selectionRange.time);
+            te::deleteRegion(*track, selectionRange.time);
+        }
+    if (changed)
+        notifyEditChanged();
+    return changed;
+}
+
+bool EditHolder::copySelectionRange()
+{
+    if (edit == nullptr || !selectionRange.isValid())
+        return false;
+    beginTransaction("Copy Range");
+    for (auto trackID : selectionRange.trackIDs)
+        if (auto* track = dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, trackID)))
+        {
+            te::split(*track, selectionRange.time.getStart());
+            te::split(*track, selectionRange.time.getEnd());
+        }
+
+    std::vector<ClipboardClip> copied;
+    for (auto trackID : selectionRange.trackIDs)
+        if (auto* track = dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, trackID)))
+            for (auto* clip : track->getClips())
+                if (selectionRange.time.contains(clip->getPosition().getStart())
+                    && clip->getPosition().getEnd() <= selectionRange.time.getEnd())
+                    copied.push_back({ clip->state.createCopy(), trackID,
+                        clip->getPosition().getStart() - selectionRange.time.getStart(),
+                        getClipKind(*clip) });
+    edit->getUndoManager().undoCurrentTransactionOnly();
+    if (copied.empty())
+        return false;
+    clipClipboard = std::move(copied);
+    notifyEditChanged();
+    return true;
+}
+
+bool EditHolder::cutSelectionRange()
+{
+    return copySelectionRange() && deleteSelectionRange();
+}
+
+bool EditHolder::duplicateSelectionRange()
+{
+    if (edit == nullptr || !selectionRange.isValid())
+        return false;
+
+    beginTransaction("Duplicate Range");
+    std::vector<ClipPlacement> placements;
+    for (auto trackID : selectionRange.trackIDs)
+        if (auto* track = dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, trackID)))
+        {
+            te::split(*track, selectionRange.time.getStart());
+            te::split(*track, selectionRange.time.getEnd());
+            for (auto* clip : track->getClips())
+                if (selectionRange.time.contains(clip->getPosition().getStart())
+                    && clip->getPosition().getEnd() <= selectionRange.time.getEnd())
+                    placements.push_back({ clip->itemID, trackID,
+                        clip->getPosition().getStart() + selectionRange.time.getLength() });
+        }
+    if (placements.empty())
+        return false;
+    const bool result = placeSelectedClips(placements, true, false);
+    if (result)
+    {
+        selectionRange.time = selectionRange.time + selectionRange.time.getLength();
+        notifySelectionChanged();
+    }
+    return result;
+}
+
+bool EditHolder::moveSelectionRange(tracktion::TimePosition newStart,
+                                    const juce::Array<te::EditItemID>& targetTracks, bool copy)
+{
+    if (edit == nullptr || !selectionRange.isValid()
+        || targetTracks.size() != selectionRange.trackIDs.size() || newStart < tracktion::TimePosition())
+        return false;
+    beginTransaction(copy ? "Copy Range" : "Move Range");
+    std::vector<ClipPlacement> placements;
+    for (int index = 0; index < selectionRange.trackIDs.size(); ++index)
+        if (auto* track = dynamic_cast<te::AudioTrack*>(
+                te::findTrackForID(*edit, selectionRange.trackIDs[index])))
+        {
+            te::split(*track, selectionRange.time.getStart());
+            te::split(*track, selectionRange.time.getEnd());
+            for (auto* clip : track->getClips())
+                if (selectionRange.time.contains(clip->getPosition().getStart())
+                    && clip->getPosition().getEnd() <= selectionRange.time.getEnd())
+                    placements.push_back({ clip->itemID, targetTracks[index],
+                        newStart + (clip->getPosition().getStart() - selectionRange.time.getStart()) });
+        }
+    if (placements.empty() || !placeSelectedClips(placements, copy, false))
+    {
+        edit->getUndoManager().undoCurrentTransactionOnly();
+        return false;
+    }
+    selectionRange.time = selectionRange.time.movedToStartAt(newStart);
+    selectionRange.trackIDs = targetTracks;
+    notifySelectionChanged();
+    return true;
+}
+
+bool EditHolder::insertSilenceAtSelectionRange()
+{
+    if (edit == nullptr || !selectionRange.isValid())
+        return false;
+    beginTransaction("Insert Silence");
+    std::vector<ClipPlacement> placements;
+    for (auto trackID : selectionRange.trackIDs)
+        if (auto* track = dynamic_cast<te::AudioTrack*>(te::findTrackForID(*edit, trackID)))
+        {
+            te::split(*track, selectionRange.time.getStart());
+            for (auto* clip : track->getClips())
+                if (clip->getPosition().getStart() >= selectionRange.time.getStart())
+                    placements.push_back({ clip->itemID, trackID,
+                        clip->getPosition().getStart() + selectionRange.time.getLength() });
+        }
+    if (placements.empty())
+        return false;
+    return placeSelectedClips(placements, false, false);
 }
 
 te::Plugin::Ptr EditHolder::addPluginToTrack(te::EditItemID trackID, const juce::String& pluginType)
@@ -1615,6 +2775,7 @@ bool EditHolder::quantiseSelectedMidi(double gridBeats, float strength, float sw
         juce::ignoreUnused(cell);
         note->setStartAndLength(tracktion::BeatPosition::fromBeats(moved), note->getLengthBeats(), undo);
     }
+    synchroniseSharedMidiPart(*clip);
     notifyEditChanged();
     return true;
 }
@@ -1637,6 +2798,7 @@ bool EditHolder::humaniseSelectedMidi(float amount, uint32_t seed)
         note->setStartAndLength(tracktion::BeatPosition::fromBeats(start), note->getLengthBeats(), undo);
         note->setVelocity(juce::jlimit(1, 127, note->getVelocity() + static_cast<int>(velocity(rng) * amount)), undo);
     }
+    synchroniseSharedMidiPart(*clip);
     notifyEditChanged();
     return true;
 }
@@ -1651,6 +2813,7 @@ bool EditHolder::addMidiNote(int pitch, double startBeat, double lengthBeats, in
                                 tracktion::BeatPosition::fromBeats(juce::jmax(0.0, startBeat)),
                                 tracktion::BeatDuration::fromBeats(lengthBeats),
                                 juce::jlimit(1, 127, velocity), 0, &edit->getUndoManager());
+    synchroniseSharedMidiPart(*clip);
     notifyEditChanged();
     return true;
 }
@@ -1667,6 +2830,7 @@ bool EditHolder::removeMidiNoteAt(int pitch, double beat)
         {
             beginTransaction("Delete MIDI note");
             clip->getSequence().removeNote(*note, &edit->getUndoManager());
+            synchroniseSharedMidiPart(*clip);
             notifyEditChanged();
             return true;
         }
@@ -1692,10 +2856,86 @@ bool EditHolder::editMidiNote(int originalPitch, double originalStartBeat, int n
                                     tracktion::BeatDuration::fromBeats(newLengthBeats), undo);
             if (newVelocity >= 0)
                 note->setVelocity(juce::jlimit(1, 127, newVelocity), undo);
+            synchroniseSharedMidiPart(*clip);
             notifyEditChanged();
             return true;
         }
     }
+    return false;
+}
+
+bool EditHolder::splitMidiNote(int pitch, double startBeat, double splitBeat)
+{
+    auto* clip = dynamic_cast<te::MidiClip*>(getSelectedClip());
+    if (clip == nullptr)
+        return false;
+    for (auto* note : clip->getSequence().getNotes())
+        if (note->getNoteNumber() == pitch
+            && std::abs(note->getStartBeat().inBeats() - startBeat) < 0.0001
+            && splitBeat > startBeat && splitBeat < note->getEndBeat().inBeats())
+        {
+            beginTransaction("Split MIDI Note");
+            auto* undo = &edit->getUndoManager();
+            const auto end = note->getEndBeat().inBeats();
+            const int velocity = note->getVelocity();
+            const bool muted = note->isMute();
+            note->setStartAndLength(tracktion::BeatPosition::fromBeats(startBeat),
+                                    tracktion::BeatDuration::fromBeats(splitBeat - startBeat), undo);
+            if (auto* right = clip->getSequence().addNote(pitch,
+                    tracktion::BeatPosition::fromBeats(splitBeat),
+                    tracktion::BeatDuration::fromBeats(end - splitBeat), velocity, 0, undo))
+                right->setMute(muted, undo);
+            synchroniseSharedMidiPart(*clip);
+            notifyEditChanged();
+            return true;
+        }
+    return false;
+}
+
+bool EditHolder::glueMidiNote(int pitch, double startBeat)
+{
+    auto* clip = dynamic_cast<te::MidiClip*>(getSelectedClip());
+    if (clip == nullptr)
+        return false;
+    te::MidiNote* selected = nullptr;
+    te::MidiNote* next = nullptr;
+    for (auto* note : clip->getSequence().getNotes())
+    {
+        if (note->getNoteNumber() != pitch)
+            continue;
+        if (std::abs(note->getStartBeat().inBeats() - startBeat) < 0.0001)
+            selected = note;
+        else if (note->getStartBeat().inBeats() > startBeat
+                 && (next == nullptr || note->getStartBeat() < next->getStartBeat()))
+            next = note;
+    }
+    if (selected == nullptr || next == nullptr)
+        return false;
+    beginTransaction("Glue MIDI Notes");
+    auto* undo = &edit->getUndoManager();
+    selected->setStartAndLength(selected->getStartBeat(),
+        next->getEndBeat() - selected->getStartBeat(), undo);
+    clip->getSequence().removeNote(*next, undo);
+    synchroniseSharedMidiPart(*clip);
+    notifyEditChanged();
+    return true;
+}
+
+bool EditHolder::setMidiNoteMuted(int pitch, double startBeat, bool muted)
+{
+    auto* clip = dynamic_cast<te::MidiClip*>(getSelectedClip());
+    if (clip == nullptr)
+        return false;
+    for (auto* note : clip->getSequence().getNotes())
+        if (note->getNoteNumber() == pitch
+            && std::abs(note->getStartBeat().inBeats() - startBeat) < 0.0001)
+        {
+            beginTransaction(muted ? "Mute MIDI Note" : "Unmute MIDI Note");
+            note->setMute(muted, &edit->getUndoManager());
+            synchroniseSharedMidiPart(*clip);
+            notifyEditChanged();
+            return true;
+        }
     return false;
 }
 
@@ -1708,6 +2948,7 @@ bool EditHolder::setMidiControllerValue(int controller, double beat, int value)
     clip->getSequence().setControllerValueAt(juce::jlimit(0, 127, controller),
         tracktion::BeatPosition::fromBeats(juce::jmax(0.0, beat)),
         juce::jlimit(0, 127, value), &edit->getUndoManager());
+    synchroniseSharedMidiPart(*clip);
     notifyEditChanged();
     return true;
 }
@@ -1942,6 +3183,12 @@ RenderProgress EditHolder::getRenderProgress() const
 
 void EditHolder::timerCallback()
 {
+    pruneSelection();
+
+    if (auditionActive && (edit == nullptr || !edit->getTransport().isPlaying()
+                           || edit->getTransport().getPosition() >= auditionEnd))
+        cancelAudition();
+
     if (edit != nullptr && edit->getTransport().isPlaying())
     {
         notifyTransportChanged();

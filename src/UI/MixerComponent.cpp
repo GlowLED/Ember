@@ -10,8 +10,9 @@ namespace
         {
             case TrackRole::audio:       return "AUDIO";
             case TrackRole::instrument:  return "INSTRUMENT";
-            case TrackRole::bus:         return "BUS";
-            case TrackRole::returnTrack: return "RETURN";
+            case TrackRole::midi:        return "MIDI";
+            case TrackRole::group:       return "GROUP";
+            case TrackRole::fxChannel:   return "FX CHANNEL";
         }
         return "TRACK";
     }
@@ -45,6 +46,7 @@ public:
         mute.setTooltip("Mute track");
         solo.setTooltip("Solo track");
         arm.setTooltip("Arm track for recording");
+        arm.setVisible(state.role != TrackRole::group && state.role != TrackRole::fxChannel);
         mute.onClick = [this] { select(); editHolder.toggleSelectedTrackMute(); };
         solo.onClick = [this] { select(); editHolder.toggleSelectedTrackSolo(); };
         arm.onClick = [this] { select(); editHolder.toggleSelectedTrackArm(); };
@@ -95,7 +97,7 @@ public:
 
     void paint(juce::Graphics& g) override
     {
-        const bool selected = editHolder.getSelectedTrackID() == state.id;
+        const bool selected = editHolder.isTrackSelected(state.id);
         g.fillAll(selected ? EmberColours::smoke.withMultipliedBrightness(0.92f) : EmberColours::coal);
         g.setColour(state.colour);
         g.fillRect(0, 0, getWidth(), 4);
@@ -168,7 +170,7 @@ private:
     MeterSnapshot meter;
     bool refreshing = false;
 
-    void select() { editHolder.selectTrack(state.id); }
+    void select(SelectionMode mode = SelectionMode::replace) { editHolder.selectTrack(state.id, mode); }
 
     juce::Rectangle<int> getMeterBounds() const
     {
@@ -192,12 +194,35 @@ private:
 
     void mouseDown(const juce::MouseEvent& event) override
     {
+        if (event.mods.isPopupMenu())
+        {
+            select();
+            static std::optional<TrackUiState> channelSettingsClipboard;
+            juce::PopupMenu menu;
+            menu.addItem(1, "Copy Channel Settings");
+            menu.addItem(2, "Paste Channel Settings", channelSettingsClipboard.has_value());
+            menu.addItem(3, "Reset Channel");
+            const int result = menu.show();
+            if (result == 1)
+                channelSettingsClipboard = state;
+            else if (result == 2 && channelSettingsClipboard.has_value())
+            {
+                editHolder.setTrackVolumeDb(state.id, channelSettingsClipboard->volumeDb);
+                editHolder.setTrackPan(state.id, channelSettingsClipboard->pan);
+            }
+            else if (result == 3)
+            {
+                editHolder.setTrackVolumeDb(state.id, 0.0f);
+                editHolder.setTrackPan(state.id, 0.0f);
+            }
+            return;
+        }
         if (getMeterBounds().contains(event.getPosition()) && meter.clipped)
         {
             editHolder.clearMeterClip(state.id);
             return;
         }
-        select();
+        select(event.mods.isShiftDown() ? SelectionMode::extend : SelectionMode::replace);
     }
 
     void showRoutingMenu()
@@ -208,7 +233,7 @@ private:
         int item = 100;
         std::vector<te::EditItemID> destinations;
         for (const auto& candidate : editHolder.getTrackUiStates())
-            if (candidate.id != state.id && (candidate.role == TrackRole::bus || candidate.role == TrackRole::returnTrack))
+            if (candidate.id != state.id && (candidate.role == TrackRole::group || candidate.role == TrackRole::fxChannel))
             {
                 menu.addItem(item++, candidate.name);
                 destinations.push_back(candidate.id);
@@ -312,11 +337,19 @@ void MixerComponent::resized()
     masterStrip->setBounds(master);
     viewport.setBounds(area);
     emptyLabel.setBounds(area);
-    constexpr int stripWidth = 96;
     stripContent.setSize(juce::jmax(area.getWidth(), static_cast<int>(strips.size()) * stripWidth),
                          juce::jmax(1, area.getHeight() - viewport.getScrollBarThickness()));
     for (size_t index = 0; index < strips.size(); ++index)
         strips[index]->setBounds(static_cast<int>(index) * stripWidth, 0, stripWidth, stripContent.getHeight());
+}
+
+void MixerComponent::mouseWheelMove(const juce::MouseEvent& event,
+                                    const juce::MouseWheelDetails& wheel)
+{
+    if (!(event.mods.isCommandDown() || event.mods.isCtrlDown()))
+        return;
+    stripWidth = juce::jlimit(72, 156, stripWidth + (wheel.deltaY > 0.0f ? 8 : -8));
+    resized();
 }
 
 void MixerComponent::rebuild()
