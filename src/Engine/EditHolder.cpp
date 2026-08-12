@@ -1760,6 +1760,24 @@ void EditHolder::beginClipEditGesture(const juce::String& name)
     beginTransaction(name);
 }
 
+void EditHolder::cancelClipEditGesture()
+{
+    if (edit == nullptr)
+        return;
+
+    edit->getUndoManager().undoCurrentTransactionOnly();
+    notifyEditChanged();
+}
+
+tracktion::TimeDuration EditHolder::getMinimumClipLength() const
+{
+    constexpr double fallbackSampleRate = 48000.0;
+    const auto deviceSampleRate = edit != nullptr
+        ? edit->engine.getDeviceManager().getSampleRate() : 0.0;
+    const auto sampleRate = deviceSampleRate > 0.0 ? deviceSampleRate : fallbackSampleRate;
+    return tracktion::TimeDuration::fromSeconds(1.0 / sampleRate);
+}
+
 bool EditHolder::placeSelectedClips(const std::vector<ClipPlacement>& placements, bool copy,
                                     bool startNewTransaction, bool sharedCopy)
 {
@@ -1869,12 +1887,57 @@ bool EditHolder::trimSelectedClip(tracktion::TimePosition newStart, tracktion::T
                                   bool startNewTransaction)
 {
     auto* clip = getSelectedClip();
-    if (clip == nullptr || newEnd <= newStart)
+    if (clip == nullptr)
         return false;
+
+    return trimClips({ { clip->itemID, newStart, newEnd } }, startNewTransaction);
+}
+
+bool EditHolder::trimClips(const std::vector<ClipTrim>& trims, bool startNewTransaction)
+{
+    if (edit == nullptr || trims.empty())
+        return false;
+
+    struct ResolvedTrim
+    {
+        te::Clip* clip = nullptr;
+        tracktion::TimePosition start;
+        tracktion::TimePosition end;
+    };
+
+    const auto minimumLength = getMinimumClipLength();
+    const auto maximumEnd = te::Edit::getMaximumEditEnd();
+    std::vector<ResolvedTrim> resolved;
+    resolved.reserve(trims.size());
+    std::set<uint64_t> seen;
+    bool changed = false;
+
+    for (const auto& trim : trims)
+    {
+        auto* clip = te::findClipForID(*edit, trim.clipID);
+        if (clip == nullptr
+            || trim.newStart < tracktion::TimePosition()
+            || trim.newEnd > maximumEnd
+            || trim.newEnd - trim.newStart < minimumLength
+            || !seen.insert(trim.clipID.getRawID()).second)
+            return false;
+
+        const auto current = clip->getPosition().time;
+        changed = changed || current.getStart() != trim.newStart || current.getEnd() != trim.newEnd;
+        resolved.push_back({ clip, trim.newStart, trim.newEnd });
+    }
+
+    if (!changed)
+        return false;
+
     if (startNewTransaction)
-        beginTransaction("Trim clip");
-    clip->setStart(newStart, true, false);
-    clip->setEnd(newEnd, true);
+        beginTransaction(resolved.size() > 1 ? "Trim clips" : "Trim clip");
+
+    for (const auto& trim : resolved)
+    {
+        trim.clip->setStart(trim.start, true, false);
+        trim.clip->setEnd(trim.end, true);
+    }
     notifyEditChanged();
     return true;
 }

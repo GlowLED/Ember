@@ -9,6 +9,8 @@ namespace
 {
 constexpr int trackDragThreshold = 4;
 constexpr int trackDragEdgeZone = 32;
+constexpr int clipTrimHandleWidth = 8;
+constexpr int minimumVisibleClipWidth = 6;
 constexpr double maxTrackDragScrollPerTick = 12.0;
 constexpr double snapMagnetRadiusPixels = 8.0;
 
@@ -257,7 +259,13 @@ void TimelineComponent::mouseDown(const juce::MouseEvent& event)
         return;
     }
 
-    if (auto* clip = findClipAt(event.getPosition()))
+    auto edgeAtPointer = DragMode::none;
+    auto* hitClip = activeTool == ProjectTool::object
+        ? findClipEdgeAt(event.getPosition(), edgeAtPointer) : nullptr;
+    if (hitClip == nullptr)
+        hitClip = findClipAt(event.getPosition());
+
+    if (auto* clip = hitClip)
     {
         if (activeTool == ProjectTool::object)
             editHolder.clearSelectionRange();
@@ -333,8 +341,9 @@ void TimelineComponent::mouseDown(const juce::MouseEvent& event)
         auto tracks = editHolder.getAudioTracks();
         const int trackIndex = tracks.indexOf(dynamic_cast<te::AudioTrack*>(clip->getTrack()));
         const auto bounds = getClipBounds(*clip, trackIndex);
-        constexpr int handle = 8;
-        if (auto* audio = dynamic_cast<te::AudioClipBase*>(clip))
+        const auto logicalBounds = getClipLogicalBounds(*clip, trackIndex);
+        if (auto* audio = dynamic_cast<te::AudioClipBase*>(clip);
+            audio != nullptr && logicalBounds.getWidth() >= minimumVisibleClipWidth)
         {
             originalFadeIn = audio->getFadeIn();
             originalFadeOut = audio->getFadeOut();
@@ -347,17 +356,15 @@ void TimelineComponent::mouseDown(const juce::MouseEvent& event)
             else if (fadeOutHandle.contains(event.getPosition()))
                 dragMode = DragMode::fadeOut;
         }
-        if (dragMode == DragMode::none && event.x <= bounds.getX() + handle)
-            dragMode = DragMode::trimStart;
-        else if (dragMode == DragMode::none && event.x >= bounds.getRight() - handle)
-            dragMode = DragMode::trimEnd;
-        else
-            if (dragMode == DragMode::none)
-                dragMode = DragMode::move;
+        if (dragMode == DragMode::none)
+            dragMode = edgeAtPointer != DragMode::none
+                ? edgeAtPointer : getClipDragModeAt(*clip, event.getPosition());
+        if (dragMode == DragMode::none)
+            dragMode = DragMode::move;
 
         const auto gestureName = dragMode == DragMode::move ? "Move clip"
             : (dragMode == DragMode::fadeIn || dragMode == DragMode::fadeOut) ? "Set clip fades"
-            : "Trim clip";
+            : editHolder.getSelectedClipIDs().size() > 1 ? "Trim clips" : "Trim clip";
         if (dragMode == DragMode::move)
         {
             clipDragOrigins.clear();
@@ -373,7 +380,23 @@ void TimelineComponent::mouseDown(const juce::MouseEvent& event)
             clipDragActive = false;
         }
         else
+        {
             editHolder.beginClipEditGesture(gestureName);
+            if (dragMode == DragMode::trimStart || dragMode == DragMode::trimEnd)
+            {
+                clipTrimOrigins.clear();
+                for (auto id : editHolder.getSelectedClipIDs())
+                    if (auto* selected = te::findClipForID(*edit, id))
+                        clipTrimOrigins.push_back({ id, selected->getPosition().time });
+                trimPrimaryClipID = clip->itemID;
+                const auto logicalEdgeX = dragMode == DragMode::trimStart
+                    ? trackHeaderWidth + getXFromTime(originalClipRange.getStart())
+                    : trackHeaderWidth + getXFromTime(originalClipRange.getEnd());
+                trimPointerOffsetPixels = event.x - logicalEdgeX;
+                hoveredTrimClipID = clip->itemID;
+                hoveredTrimEdge = dragMode;
+            }
+        }
     }
     else
     {
@@ -534,20 +557,8 @@ void TimelineComponent::mouseDrag(const juce::MouseEvent& event)
             repaint();
             return;
         }
-        else if (dragMode == DragMode::trimStart)
-        {
-            auto* selected = editHolder.getSelectedClip();
-            const auto snapped = resolveSnap(current, SnapOperation::trim, selected,
-                                             event.mods.isCommandDown() || event.mods.isCtrlDown());
-            editHolder.trimSelectedClip(snapped.time, originalClipRange.getEnd(), false);
-        }
-        else if (dragMode == DragMode::trimEnd)
-        {
-            auto* selected = editHolder.getSelectedClip();
-            const auto snapped = resolveSnap(current, SnapOperation::trim, selected,
-                                             event.mods.isCommandDown() || event.mods.isCtrlDown());
-            editHolder.trimSelectedClip(originalClipRange.getStart(), snapped.time, false);
-        }
+        else if (dragMode == DragMode::trimStart || dragMode == DragMode::trimEnd)
+            updateClipTrim(event);
         else if (auto* audio = dynamic_cast<te::AudioClipBase*>(editHolder.getSelectedClip()))
         {
             const auto length = originalClipRange.getLength();
@@ -638,11 +649,99 @@ void TimelineComponent::mouseUp(const juce::MouseEvent& event)
 
     clipDragOrigins.clear();
     clipDragActive = false;
+    clearClipTrimState();
     mutePaintVisited.clear();
     dragMode = DragMode::none;
     marqueeBounds = {};
     activeSnapGuide.reset();
     repaint();
+}
+
+void TimelineComponent::mouseMove(const juce::MouseEvent& event)
+{
+    updateClipEdgeHover(event.getPosition());
+}
+
+void TimelineComponent::mouseExit(const juce::MouseEvent&)
+{
+    if (dragMode == DragMode::none)
+    {
+        hoveredTrimClipID = {};
+        hoveredTrimEdge = DragMode::none;
+        setMouseCursor(juce::MouseCursor::NormalCursor);
+        repaint();
+    }
+}
+
+TimelineComponent::DragMode TimelineComponent::getClipDragModeAt(
+    const te::Clip& clip, juce::Point<int> point) const
+{
+    const auto tracks = editHolder.getAudioTracks();
+    const auto trackIndex = tracks.indexOf(dynamic_cast<te::AudioTrack*>(clip.getTrack()));
+    if (!juce::isPositiveAndBelow(trackIndex, tracks.size()))
+        return DragMode::none;
+
+    const auto bounds = getClipBounds(clip, trackIndex);
+    constexpr int outsideHandleMargin = clipTrimHandleWidth / 2;
+    if (!bounds.expanded(outsideHandleMargin, 0).contains(point))
+        return DragMode::none;
+
+    const auto logicalBounds = getClipLogicalBounds(clip, trackIndex);
+    if (auto* audio = dynamic_cast<const te::AudioClipBase*>(&clip);
+        audio != nullptr && logicalBounds.getWidth() >= minimumVisibleClipWidth)
+    {
+        const int fadeInX = bounds.getX()
+            + juce::roundToInt(audio->getFadeIn().inSeconds() * pixelsPerSecond);
+        const int fadeOutX = bounds.getRight()
+            - juce::roundToInt(audio->getFadeOut().inSeconds() * pixelsPerSecond);
+        const auto fadeInHandle = juce::Rectangle<int>(fadeInX - 5, bounds.getY(), 10, 10);
+        const auto fadeOutHandle = juce::Rectangle<int>(fadeOutX - 5, bounds.getY(), 10, 10);
+        if (fadeInHandle.contains(point) || fadeOutHandle.contains(point))
+            return DragMode::none;
+    }
+
+    const auto distanceFromStart = std::abs(point.x - bounds.getX());
+    const auto distanceFromEnd = std::abs(point.x - bounds.getRight());
+    if (distanceFromStart <= clipTrimHandleWidth && distanceFromStart <= distanceFromEnd)
+        return DragMode::trimStart;
+    if (distanceFromEnd <= clipTrimHandleWidth)
+        return DragMode::trimEnd;
+    return DragMode::none;
+}
+
+void TimelineComponent::updateClipEdgeHover(juce::Point<int> point)
+{
+    if (dragMode != DragMode::none)
+        return;
+
+    te::EditItemID clipID;
+    auto edge = DragMode::none;
+    if (activeTool == ProjectTool::object)
+        if (auto* clip = findClipEdgeAt(point, edge))
+        {
+            if (edge != DragMode::none)
+                clipID = clip->itemID;
+        }
+
+    if (clipID == hoveredTrimClipID && edge == hoveredTrimEdge)
+        return;
+
+    hoveredTrimClipID = clipID;
+    hoveredTrimEdge = edge;
+    setMouseCursor(edge == DragMode::trimStart || edge == DragMode::trimEnd
+        ? juce::MouseCursor::LeftRightResizeCursor
+        : juce::MouseCursor::NormalCursor);
+    repaint();
+}
+
+void TimelineComponent::clearClipTrimState()
+{
+    clipTrimOrigins.clear();
+    trimPrimaryClipID = {};
+    trimPointerOffsetPixels = 0;
+    hoveredTrimClipID = {};
+    hoveredTrimEdge = DragMode::none;
+    setMouseCursor(juce::MouseCursor::NormalCursor);
 }
 
 void TimelineComponent::mouseDoubleClick(const juce::MouseEvent& event)
@@ -707,9 +806,12 @@ bool TimelineComponent::keyPressed(const juce::KeyPress& key)
     if ((trackDrag.trackID.isValid() || dragMode != DragMode::none)
         && key == juce::KeyPress::escapeKey)
     {
+        if (dragMode == DragMode::trimStart || dragMode == DragMode::trimEnd)
+            editHolder.cancelClipEditGesture();
         clearTrackDrag();
         clipDragOrigins.clear();
         clipDragActive = false;
+        clearClipTrimState();
         mutePaintVisited.clear();
         marqueeBounds = {};
         dragMode = DragMode::none;
@@ -945,6 +1047,32 @@ double TimelineComponent::getTimeGridStepSeconds(bool forDrawing) const
     return step;
 }
 
+tracktion::TimeDuration TimelineComponent::getClipTrimMinimumLength(
+    const ClipTrimOrigin& origin, DragMode edge, bool bypassSnap) const
+{
+    const auto physicalMinimum = editHolder.getMinimumClipLength();
+    const auto& settings = editHolder.getTimelineSettings();
+    auto* edit = editHolder.getEdit();
+    if (edit == nullptr || !settings.snapEnabled || bypassSnap)
+        return physicalMinimum;
+
+    if (settings.timeFormat == TimelineTimeFormat::minutesSeconds)
+        return tracktion::TimeDuration::fromSeconds(
+            juce::jmax(physicalMinimum.inSeconds(), getTimeGridStepSeconds(false)));
+
+    const auto fixedEdge = edge == DragMode::trimStart
+        ? origin.range.getEnd() : origin.range.getStart();
+    const auto stepBeats = getMusicalGridStepBeats(fixedEdge, false);
+    const auto fixedBeat = edit->tempoSequence.toBeats(fixedEdge).inBeats();
+    const auto stepDirection = edge == DragMode::trimStart && fixedBeat >= stepBeats ? -1.0 : 1.0;
+    const auto otherBeat = fixedBeat + stepDirection * stepBeats;
+    const auto otherEdge = edit->tempoSequence.toTime(
+        tracktion::BeatPosition::fromBeats(otherBeat));
+    const auto gridLength = std::abs((otherEdge - fixedEdge).inSeconds());
+    return tracktion::TimeDuration::fromSeconds(
+        juce::jmax(physicalMinimum.inSeconds(), gridLength));
+}
+
 tracktion::TimePosition TimelineComponent::snapToGrid(
     tracktion::TimePosition raw,
     std::optional<tracktion::TimePosition> relativeOrigin) const
@@ -1035,7 +1163,8 @@ TimelineComponent::SnapResult TimelineComponent::resolveSnap(
         for (auto* track : editHolder.getAudioTracks())
             for (auto* clip : track->getClips())
             {
-                if (clip == sourceClip)
+                if (clip == sourceClip
+                    || (operation == SnapOperation::trim && editHolder.isClipSelected(clip->itemID)))
                     continue;
                 const std::array targets { clip->getPosition().getStart(), clip->getPosition().getEnd() };
                 for (const auto target : targets)
@@ -1119,12 +1248,20 @@ std::vector<TimelineComponent::GridLine> TimelineComponent::buildGridLines() con
     return lines;
 }
 
-juce::Rectangle<int> TimelineComponent::getClipBounds(const te::Clip& clip, int trackIndex) const
+juce::Rectangle<int> TimelineComponent::getClipLogicalBounds(const te::Clip& clip,
+                                                              int trackIndex) const
 {
     const auto x1 = trackHeaderWidth + getXFromTime(clip.getPosition().getStart());
     const auto x2 = trackHeaderWidth + getXFromTime(clip.getPosition().getEnd());
     const auto y = rulerHeight + static_cast<int>(trackIndex * pixelsPerTrack - verticalOffsetPixels);
-    return { x1, y, juce::jmax(1, x2 - x1), static_cast<int>(pixelsPerTrack) };
+    return { x1, y, juce::jmax(0, x2 - x1), static_cast<int>(pixelsPerTrack) };
+}
+
+juce::Rectangle<int> TimelineComponent::getClipBounds(const te::Clip& clip, int trackIndex) const
+{
+    auto bounds = getClipLogicalBounds(clip, trackIndex);
+    bounds.setWidth(juce::jmax(minimumVisibleClipWidth, bounds.getWidth()));
+    return bounds;
 }
 
 te::Clip* TimelineComponent::findClipAt(juce::Point<int> point) const
@@ -1140,6 +1277,48 @@ te::Clip* TimelineComponent::findClipAt(juce::Point<int> point) const
         if (getClipBounds(*clip, trackIndex).contains(point))
             return clip;
     return nullptr;
+}
+
+te::Clip* TimelineComponent::findClipEdgeAt(juce::Point<int> point, DragMode& edge) const
+{
+    edge = DragMode::none;
+    auto* edit = editHolder.getEdit();
+    if (edit == nullptr || point.x < trackHeaderWidth - clipTrimHandleWidth
+        || point.y < rulerHeight)
+        return nullptr;
+
+    const auto tracks = editHolder.getAudioTracks();
+    const int trackIndex = getTrackFromY(point.y - rulerHeight);
+    if (!juce::isPositiveAndBelow(trackIndex, tracks.size()))
+        return nullptr;
+
+    te::Clip* bestClip = nullptr;
+    auto bestEdge = DragMode::none;
+    int bestPriority = std::numeric_limits<int>::max();
+    int bestDistance = std::numeric_limits<int>::max();
+    for (auto* clip : tracks[trackIndex]->getClips())
+    {
+        const auto candidateEdge = getClipDragModeAt(*clip, point);
+        if (candidateEdge == DragMode::none)
+            continue;
+
+        const auto bounds = getClipBounds(*clip, trackIndex);
+        const int distance = candidateEdge == DragMode::trimStart
+            ? std::abs(point.x - bounds.getX()) : std::abs(point.x - bounds.getRight());
+        const int priority = clip->itemID == hoveredTrimClipID ? 0
+            : clip->itemID == editHolder.getSelectedClipID() ? 1
+            : editHolder.isClipSelected(clip->itemID) ? 2 : 3;
+        if (priority < bestPriority || (priority == bestPriority && distance < bestDistance))
+        {
+            bestClip = clip;
+            bestEdge = candidateEdge;
+            bestPriority = priority;
+            bestDistance = distance;
+        }
+    }
+
+    edge = bestEdge;
+    return bestClip;
 }
 
 int TimelineComponent::getXFromTime(tracktion::TimePosition time) const
@@ -1558,6 +1737,78 @@ void TimelineComponent::editChanged()
     repaint();
 }
 
+void TimelineComponent::updateClipTrim(const juce::MouseEvent& event)
+{
+    auto* edit = editHolder.getEdit();
+    if (edit == nullptr || clipTrimOrigins.empty() || !trimPrimaryClipID.isValid())
+        return;
+
+    const auto primary = std::find_if(clipTrimOrigins.begin(), clipTrimOrigins.end(),
+        [this](const auto& origin) { return origin.clipID == trimPrimaryClipID; });
+    if (primary == clipTrimOrigins.end())
+        return;
+
+    auto* primaryClip = te::findClipForID(*edit, trimPrimaryClipID);
+    if (primaryClip == nullptr)
+        return;
+
+    const bool bypassSnap = event.mods.isCommandDown() || event.mods.isCtrlDown();
+    const auto current = getTimeFromX(event.x - trimPointerOffsetPixels - trackHeaderWidth);
+    const auto snapped = resolveSnap(current, SnapOperation::trim, primaryClip, bypassSnap);
+    const auto primaryEdge = dragMode == DragMode::trimStart
+        ? primary->range.getStart() : primary->range.getEnd();
+    auto deltaSeconds = (snapped.time - primaryEdge).inSeconds();
+    const auto maximumEndSeconds = te::Edit::getMaximumEditEnd().inSeconds();
+
+    double minimumDelta = -std::numeric_limits<double>::infinity();
+    double maximumDelta = std::numeric_limits<double>::infinity();
+    for (const auto& origin : clipTrimOrigins)
+    {
+        const auto start = origin.range.getStart().inSeconds();
+        const auto end = origin.range.getEnd().inSeconds();
+        const auto length = end - start;
+        const auto minimumLengthSeconds = getClipTrimMinimumLength(
+            origin, dragMode, bypassSnap).inSeconds();
+        if (dragMode == DragMode::trimStart)
+        {
+            minimumDelta = juce::jmax(minimumDelta, -start);
+            maximumDelta = juce::jmin(maximumDelta, length - minimumLengthSeconds);
+        }
+        else
+        {
+            minimumDelta = juce::jmax(minimumDelta, minimumLengthSeconds - length);
+            maximumDelta = juce::jmin(maximumDelta, maximumEndSeconds - end);
+        }
+    }
+    if (minimumDelta > maximumDelta)
+    {
+        activeSnapGuide.reset();
+        return;
+    }
+    deltaSeconds = juce::jlimit(minimumDelta, maximumDelta, deltaSeconds);
+
+    std::vector<ClipTrim> trims;
+    trims.reserve(clipTrimOrigins.size());
+    for (const auto& origin : clipTrimOrigins)
+    {
+        auto start = origin.range.getStart();
+        auto end = origin.range.getEnd();
+        const auto delta = tracktion::TimeDuration::fromSeconds(deltaSeconds);
+        if (dragMode == DragMode::trimStart)
+            start = start + delta;
+        else
+            end = end + delta;
+        trims.push_back({ origin.clipID, start, end });
+    }
+
+    const auto actualPrimaryEdge = primaryEdge + tracktion::TimeDuration::fromSeconds(deltaSeconds);
+    if (actualPrimaryEdge != snapped.time)
+        activeSnapGuide.reset();
+    editHolder.trimClips(trims, false);
+    hoveredTrimEdge = dragMode;
+    repaint();
+}
+
 void TimelineComponent::drawTimeRuler(juce::Graphics& g, juce::Rectangle<int> bounds)
 {
     g.setColour(EmberColours::graphite);
@@ -1719,7 +1970,10 @@ void TimelineComponent::drawClips(juce::Graphics& g, juce::Rectangle<int> bounds
         const auto trackColour = editHolder.getTrackColour(track->itemID);
         for (auto* clip : track->getClips())
         {
-            const auto clipBounds = getClipBounds(*clip, trackIndex).reduced(1);
+            const auto logicalBounds = getClipLogicalBounds(*clip, trackIndex);
+            const bool usesMinimumVisibleWidth = logicalBounds.getWidth() < minimumVisibleClipWidth;
+            const auto clipBounds = getClipBounds(*clip, trackIndex)
+                .withTrimmedTop(1).withTrimmedBottom(1);
             if (!clipBounds.intersects(bounds))
                 continue;
             const bool selected = editHolder.isClipSelected(clip->itemID);
@@ -1742,7 +1996,12 @@ void TimelineComponent::drawClips(juce::Graphics& g, juce::Rectangle<int> bounds
 
             auto content = clipBounds.reduced(4, 5);
             content.removeFromTop(10);
-            if (auto* part = dynamic_cast<te::ContainerClip*>(clip))
+            if (usesMinimumVisibleWidth)
+            {
+                // The minimum-width proxy represents the real time range without pretending
+                // that the extra pixels contain source material.
+            }
+            else if (auto* part = dynamic_cast<te::ContainerClip*>(clip))
             {
                 g.setColour(EmberColours::bone.withAlpha(clip->isMuted() ? 0.24f : 0.52f));
                 int lane = 0;
@@ -1811,7 +2070,8 @@ void TimelineComponent::drawClips(juce::Graphics& g, juce::Rectangle<int> bounds
                                static_cast<float>(x + clipBounds.getHeight()), static_cast<float>(clipBounds.getY()));
             }
 
-            if (auto* audio = dynamic_cast<te::AudioClipBase*>(clip); audio != nullptr && !isAudioPart)
+            if (auto* audio = dynamic_cast<te::AudioClipBase*>(clip);
+                audio != nullptr && !isAudioPart && !usesMinimumVisibleWidth)
             {
                 const auto fadeInX = clipBounds.getX() + juce::roundToInt(audio->getFadeIn().inSeconds() * pixelsPerSecond);
                 const auto fadeOutX = clipBounds.getRight() - juce::roundToInt(audio->getFadeOut().inSeconds() * pixelsPerSecond);
@@ -1831,10 +2091,29 @@ void TimelineComponent::drawClips(juce::Graphics& g, juce::Rectangle<int> bounds
 
             g.setColour(primary ? EmberColours::ember : selected ? EmberColours::bone : colour.brighter(0.18f));
             g.drawRoundedRectangle(clipBounds.toFloat(), 3.0f, primary ? 2.5f : selected ? 1.7f : 1.0f);
-            g.setColour(EmberColours::bone);
-            g.setFont(juce::Font(juce::FontOptions("Atkinson Hyperlegible", 10.0f, juce::Font::bold)));
-            g.drawFittedText(clip->getName(), clipBounds.reduced(6, 2).removeFromTop(14),
-                             juce::Justification::centredLeft, 1);
+
+            const bool activeTrim = dragMode == DragMode::trimStart || dragMode == DragMode::trimEnd;
+            const bool showTrimEdge = (activeTrim && selected)
+                || (!activeTrim && clip->itemID == hoveredTrimClipID);
+            const auto trimEdge = activeTrim ? dragMode : hoveredTrimEdge;
+            if (showTrimEdge && (trimEdge == DragMode::trimStart || trimEdge == DragMode::trimEnd))
+            {
+                const auto x = trimEdge == DragMode::trimStart
+                    ? clipBounds.getX() : clipBounds.getRight() - 1;
+                g.setColour(EmberColours::ember);
+                g.drawVerticalLine(x, static_cast<float>(clipBounds.getY() + 3),
+                                   static_cast<float>(clipBounds.getBottom() - 3));
+                g.drawVerticalLine(x + (trimEdge == DragMode::trimStart ? 1 : -1),
+                                   static_cast<float>(clipBounds.getY() + 5),
+                                   static_cast<float>(clipBounds.getBottom() - 5));
+            }
+            if (!usesMinimumVisibleWidth)
+            {
+                g.setColour(EmberColours::bone);
+                g.setFont(juce::Font(juce::FontOptions("Atkinson Hyperlegible", 10.0f, juce::Font::bold)));
+                g.drawFittedText(clip->getName(), clipBounds.reduced(6, 2).removeFromTop(14),
+                                 juce::Justification::centredLeft, 1);
+            }
         }
     }
 }
@@ -2003,6 +2282,9 @@ void TimelineComponent::setActiveTool(int toolIndex)
         return;
     activeTool = static_cast<ProjectTool>(toolIndex);
     invalidDrawTrack.reset();
+    hoveredTrimClipID = {};
+    hoveredTrimEdge = DragMode::none;
+    setMouseCursor(juce::MouseCursor::NormalCursor);
     if (onContextMessage)
     {
         static const std::array<juce::String, 10> hints {

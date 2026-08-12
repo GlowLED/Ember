@@ -59,6 +59,13 @@ struct ClipPlacement
     tracktion::TimePosition newStart;
 };
 
+struct ClipTrim
+{
+    te::EditItemID clipID;
+    tracktion::TimePosition newStart;
+    tracktion::TimePosition newEnd;
+};
+
 struct MeterSnapshot
 {
     float leftDb = -100.0f;
@@ -285,9 +292,12 @@ public:
     bool canPlaceClipOnTrack(const te::Clip&, te::EditItemID trackID) const;
     bool canPlaceClipKindOnTrack(ClipKind, te::EditItemID trackID) const;
     void beginClipEditGesture(const juce::String& name);
+    void cancelClipEditGesture();
+    tracktion::TimeDuration getMinimumClipLength() const;
     bool placeSelectedClips(const std::vector<ClipPlacement>&, bool copy,
                             bool startNewTransaction = true, bool sharedCopy = false);
     bool moveSelectedClip(tracktion::TimePosition newStart, bool startNewTransaction = true);
+    bool trimClips(const std::vector<ClipTrim>&, bool startNewTransaction = true);
     bool trimSelectedClip(tracktion::TimePosition newStart, tracktion::TimePosition newEnd,
                           bool startNewTransaction = true);
     bool shuffleSelectedClip(tracktion::TimePosition desiredStart, bool startNewTransaction = true);
